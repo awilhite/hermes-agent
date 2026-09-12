@@ -679,21 +679,33 @@ def _patch_title_body(conn, task_id: str, payload: UpdateTaskBody, board: Option
     """PATCH title/body phase: one UPDATE + ``edited`` event, then the post-commit observer
     (field names only — values never leave the DB via this payload)."""
     with kanban_db.write_txn(conn):
+        before = conn.execute(
+            "SELECT title, body FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()
         sets, vals = [], []
+        changed_fields: list[str] = []
         if payload.title is not None:
             if not payload.title.strip():
                 raise HTTPException(status_code=400, detail="title cannot be empty")
             sets.append("title = ?")
-            vals.append(payload.title.strip())
+            title = payload.title.strip()
+            vals.append(title)
+            if before is not None and title != before["title"]:
+                changed_fields.append("title")
         if payload.body is not None:
             sets.append("body = ?")
             vals.append(payload.body)
+            if before is not None and payload.body != before["body"]:
+                changed_fields.append("body")
         vals.append(task_id)
         conn.execute(f"UPDATE tasks SET {', '.join(sets)} WHERE id = ?", vals)
         conn.execute(
             "INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'edited', NULL, ?)",
             (task_id, int(time.time())))
-        kanban_db.revoke_ready_authorization_in_txn(conn, task_id, reason="title_or_body_changed")
+        if changed_fields:
+            kanban_db.revoke_ready_authorization_in_txn(
+                conn, task_id, changed_fields=changed_fields,
+            )
     kanban_db.notify_task_updated(
         conn, task_id, [f for f in ("title", "body") if getattr(payload, f) is not None], board=board)
 

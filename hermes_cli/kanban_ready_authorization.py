@@ -27,6 +27,7 @@ _TASK_PACKET_COLUMNS = (
     "project_id",
     "workspace_kind",
     "workspace_path",
+    "branch_name",
     "skills",
     "model_override",
     "provider_override",

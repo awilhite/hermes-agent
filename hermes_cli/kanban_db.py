@@ -24,7 +24,7 @@ import time
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Collection, Iterable, Optional
 
 from toolsets import get_toolset_names
 
@@ -1531,6 +1531,9 @@ def assign_task(conn: sqlite3.Connection, task_id: str, profile: Optional[str]) 
                 "UPDATE tasks SET assignee = ?, consecutive_failures = 0, "
                 "last_failure_error = NULL WHERE id = ?", (profile, task_id),
             )
+            revoke_ready_authorization_in_txn(
+                conn, task_id, changed_fields=("assignee",),
+            )
         else:
             conn.execute("UPDATE tasks SET assignee = ? WHERE id = ?", (profile, task_id))
         _append_event(conn, task_id, "assigned", {"assignee": profile})
@@ -1561,13 +1564,25 @@ def _set_task_override(
     """Per-task override write: refuse archived tasks, record ``event_kind``,
     then fire the task-updated observer AFTER commit (RFC #58548)."""
     with write_txn(conn):
-        status = _task_status(conn, task_id)
-        if status is None:
+        columns = ", ".join(("status", *changed_fields))
+        before = conn.execute(
+            f"SELECT {columns} FROM tasks WHERE id = ?",  # noqa: S608 - fixed internal columns
+            (task_id,),
+        ).fetchone()
+        if before is None:
             return False
-        if status == "archived":
+        if before["status"] == "archived":
             raise RuntimeError(f"{archived_msg} on archived task {task_id}")
         conn.execute(sql, (*params, task_id))
         _append_event(conn, task_id, event_kind, payload)
+        after = conn.execute(
+            f"SELECT {', '.join(changed_fields)} FROM tasks WHERE id = ?",  # noqa: S608
+            (task_id,),
+        ).fetchone()
+        if any(before[field] != after[field] for field in changed_fields):
+            revoke_ready_authorization_in_txn(
+                conn, task_id, changed_fields=changed_fields,
+            )
     notify_task_updated(conn, task_id, changed_fields)
     return True
 
@@ -1595,6 +1610,10 @@ def link_tasks(conn: sqlite3.Connection, parent_id: str, child_id: str) -> None:
             raise ValueError(f"unknown task(s): {', '.join(missing)}")
         if _would_cycle(conn, parent_id, child_id):
             raise ValueError(f"linking {parent_id} -> {child_id} would create a cycle")
+        existed = conn.execute(
+            "SELECT 1 FROM task_links WHERE parent_id = ? AND child_id = ?",
+            (parent_id, child_id),
+        ).fetchone() is not None
         _link(conn, parent_id, child_id)
         # If child was ready but parent is not yet done, demote child to todo.
         if _task_status(conn, parent_id) != "done":
@@ -1604,6 +1623,10 @@ def link_tasks(conn: sqlite3.Connection, parent_id: str, child_id: str) -> None:
         _append_event(
             conn, child_id, "linked", {"parent": parent_id, "child": child_id},
         )
+        if not existed:
+            revoke_ready_authorization_in_txn(
+                conn, child_id, changed_fields=("direct_parents",),
+            )
         _inherit_notify_subs(conn, child_id, (parent_id,))
 
 
@@ -1633,6 +1656,9 @@ def unlink_tasks(conn: sqlite3.Connection, parent_id: str, child_id: str) -> boo
         removed = cur.rowcount > 0
         if removed:
             _append_event(conn, child_id, "unlinked", {"parent": parent_id, "child": child_id})
+            revoke_ready_authorization_in_txn(
+                conn, child_id, changed_fields=("direct_parents",),
+            )
     if removed:
         # Re-gate the child now (as complete_task/unblock_task do) instead of
         # leaving it in todo until the next tick.
@@ -1813,6 +1839,9 @@ def add_attachment(
             conn, task_id, "attached",
             {"filename": filename.strip(), "size": int(size), "by": uploaded_by},
         )
+        revoke_ready_authorization_in_txn(
+            conn, task_id, changed_fields=("attachments",),
+        )
         return int(cur.lastrowid or 0)
 
 
@@ -1833,6 +1862,9 @@ def delete_attachment(conn: sqlite3.Connection, attachment_id: int) -> Optional[
             return None
         conn.execute("DELETE FROM task_attachments WHERE id = ?", (attachment_id,))
         _append_event(conn, att.task_id, "attachment_removed", {"filename": att.filename})
+        revoke_ready_authorization_in_txn(
+            conn, att.task_id, changed_fields=("attachments",),
+        )
     with contextlib.suppress(OSError):
         p = Path(att.stored_path)
         if p.is_file():
@@ -2141,11 +2173,13 @@ def authorize_ready_in_txn(
 
 
 def revoke_ready_authorization_in_txn(
-    conn: sqlite3.Connection, task_id: str, *, reason: str,
+    conn: sqlite3.Connection, task_id: str, *,
+    changed_fields: Collection[str] = (), reason: str = "work_packet_changed",
 ) -> bool:
     """Clear a current receipt and hold a Ready card for deliberate re-approval."""
     row = conn.execute(
-        "SELECT status, ready_authorization_digest FROM tasks WHERE id = ?", (task_id,),
+        "SELECT status, ready_authorization_digest, ready_authorization_event_id "
+        "FROM tasks WHERE id = ?", (task_id,),
     ).fetchone()
     if row is None or not row["ready_authorization_digest"]:
         return False
@@ -2156,7 +2190,17 @@ def revoke_ready_authorization_in_txn(
         "ready_authorization_event_id = NULL, ready_authorization_needed = 1 WHERE id = ?",
         (task_id,),
     )
-    _append_event(conn, task_id, "authorization_revoked", {"reason": reason})
+    _append_event(
+        conn,
+        task_id,
+        "authorization_revoked",
+        {
+            "reason": reason,
+            "changed_fields": sorted(set(changed_fields)),
+            "prior_digest": row["ready_authorization_digest"],
+            "prior_authorization_event_id": row["ready_authorization_event_id"],
+        },
+    )
     return True
 
 

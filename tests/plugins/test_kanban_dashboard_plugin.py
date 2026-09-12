@@ -1369,6 +1369,37 @@ def test_unverifiable_packet_rolls_back_ready_status_and_event(client):
         ).fetchone()[0] == 0
 
 
+def test_priority_and_comment_preserve_ready_authorization(client):
+    _enable_ready_authorization()
+    task_id = client.post(
+        "/api/plugins/kanban/tasks", json={"title": "Editable metadata"},
+    ).json()["task"]["id"]
+    assert client.patch(
+        f"/api/plugins/kanban/tasks/{task_id}", json={"status": "todo"},
+    ).status_code == 200
+    assert client.patch(
+        f"/api/plugins/kanban/tasks/{task_id}", json={"status": "ready"},
+    ).status_code == 200
+    with kbc.connect_closing() as conn:
+        digest = conn.execute(
+            "SELECT ready_authorization_digest FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()[0]
+
+    assert client.patch(
+        f"/api/plugins/kanban/tasks/{task_id}", json={"priority": 9},
+    ).status_code == 200
+    assert client.post(
+        f"/api/plugins/kanban/tasks/{task_id}/comments",
+        json={"author": "Austin", "body": "Context, not instructions."},
+    ).status_code == 200
+    with kbc.connect_closing() as conn:
+        row = conn.execute(
+            "SELECT status, ready_authorization_digest, ready_authorization_needed "
+            "FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()
+    assert tuple(row) == ("ready", digest, 0)
+
+
 def test_claim_rejects_out_of_band_attachment_change(client, tmp_path):
     _enable_ready_authorization()
     task_id = client.post(

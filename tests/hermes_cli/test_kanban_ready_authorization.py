@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import sqlite3
+import json
 from pathlib import Path
 
 import pytest
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
+from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli.kanban_ready_authorization import compute_ready_packet_digest
 
 
@@ -41,7 +43,8 @@ def _packet_connection(tmp_path: Path, *, reverse: bool) -> sqlite3.Connection:
         """
         CREATE TABLE tasks (
             id TEXT PRIMARY KEY, title TEXT, body TEXT, assignee TEXT, tenant TEXT,
-            project_id TEXT, workspace_kind TEXT, workspace_path TEXT, skills TEXT,
+            project_id TEXT, workspace_kind TEXT, workspace_path TEXT, branch_name TEXT,
+            skills TEXT,
             model_override TEXT, provider_override TEXT, reasoning_effort TEXT,
             max_runtime_seconds INTEGER, max_retries INTEGER, goal_mode INTEGER,
             goal_max_turns INTEGER, workflow_template_id TEXT, current_step_key TEXT,
@@ -55,10 +58,10 @@ def _packet_connection(tmp_path: Path, *, reverse: bool) -> sqlite3.Connection:
         """
     )
     conn.execute(
-        "INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (
             "task", "Title", "Body", "worker", "tenant", "project", "scratch",
-            None, '["a","b"]', "model", "provider", "high", 120, 2, 1, 6,
+            None, "approved-branch", '["a","b"]', "model", "provider", "high", 120, 2, 1, 6,
             "workflow", "step", "durable-result",
         ),
     )
@@ -114,3 +117,121 @@ def test_packet_digest_fails_closed_when_declared_size_is_wrong(tmp_path):
         conn.close()
     assert result.digest is None
     assert result.reason == "attachment_size_mismatch"
+
+
+def _create_authorized_task(conn, title="Authorized", **kwargs):
+    task_id = kb.create_task(conn, title=title, **kwargs)
+    with kb.write_txn(conn):
+        kb.authorize_ready_in_txn(
+            conn, task_id, actor="test-owner", source="interactive-session",
+        )
+    return task_id
+
+
+@pytest.mark.parametrize(
+    ("field", "mutate"),
+    [
+        ("assignee", lambda conn, task_id: kb.assign_task(conn, task_id, "reviewer")),
+        (
+            "model_override",
+            lambda conn, task_id: kb.set_model_override(
+                conn, task_id, "gpt-test", provider="openai"
+            ),
+        ),
+        (
+            "reasoning_effort",
+            lambda conn, task_id: kb.set_reasoning_effort(conn, task_id, "high"),
+        ),
+    ],
+)
+def test_execution_control_mutation_revokes_authorization(kanban_home, field, mutate):
+    with kbc.connect_closing() as conn:
+        task_id = _create_authorized_task(conn, assignee="worker")
+        mutate(conn, task_id)
+        row = conn.execute(
+            "SELECT status, ready_authorization_digest, ready_authorization_needed "
+            "FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()
+        event = conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? "
+            "AND kind = 'authorization_revoked' ORDER BY id DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+    assert tuple(row) == ("todo", None, 1)
+    assert json.loads(event["payload"])["changed_fields"] == (
+        ["model_override", "provider_override"]
+        if field == "model_override" else [field]
+    )
+
+
+def test_setting_same_execution_control_preserves_authorization(kanban_home):
+    with kbc.connect_closing() as conn:
+        task_id = _create_authorized_task(conn, assignee="worker")
+        digest = conn.execute(
+            "SELECT ready_authorization_digest FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()[0]
+        assert kb.assign_task(conn, task_id, "worker") is True
+        row = conn.execute(
+            "SELECT status, ready_authorization_digest FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()
+    assert tuple(row) == ("ready", digest)
+
+
+def test_default_assignee_change_revokes_before_dispatch(kanban_home):
+    with kbc.connect_closing() as conn:
+        task_id = _create_authorized_task(conn, assignee=None)
+        assert kbd._apply_default_assignee(
+            conn, task_id, "default-worker", dry_run=False,
+        ) is True
+        row = conn.execute(
+            "SELECT status, assignee, ready_authorization_digest "
+            "FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()
+    assert tuple(row) == ("todo", "default-worker", None)
+
+
+def test_parent_link_and_unlink_each_revoke_authorization(kanban_home):
+    with kbc.connect_closing() as conn:
+        parent_id = kb.create_task(conn, title="Parent")
+        child_id = _create_authorized_task(conn, "Child")
+        kb.link_tasks(conn, parent_id, child_id)
+        assert kb.get_task(conn, child_id).status == "todo"
+        with kb.write_txn(conn):
+            kb.authorize_ready_in_txn(
+                conn, child_id, actor="test-owner", source="interactive-session",
+            )
+        assert kb.unlink_tasks(conn, parent_id, child_id) is True
+        payloads = [
+            json.loads(row["payload"])
+            for row in conn.execute(
+                "SELECT payload FROM task_events WHERE task_id = ? "
+                "AND kind = 'authorization_revoked' ORDER BY id",
+                (child_id,),
+            ).fetchall()
+        ]
+    assert len(payloads) == 2
+    assert all(payload["changed_fields"] == ["direct_parents"] for payload in payloads)
+
+
+def test_attachment_add_and_delete_each_revoke_authorization(kanban_home):
+    with kbc.connect_closing() as conn:
+        task_id = _create_authorized_task(conn)
+        attachment_id = kb.store_attachment_bytes(
+            conn, task_id, "evidence.txt", b"evidence", content_type="text/plain",
+        )
+        assert kb.get_task(conn, task_id).status == "todo"
+        with kb.write_txn(conn):
+            kb.authorize_ready_in_txn(
+                conn, task_id, actor="test-owner", source="interactive-session",
+            )
+        assert kb.delete_attachment(conn, attachment_id) is not None
+        payloads = [
+            json.loads(row["payload"])
+            for row in conn.execute(
+                "SELECT payload FROM task_events WHERE task_id = ? "
+                "AND kind = 'authorization_revoked' ORDER BY id",
+                (task_id,),
+            ).fetchall()
+        ]
+    assert len(payloads) == 2
+    assert all(payload["changed_fields"] == ["attachments"] for payload in payloads)

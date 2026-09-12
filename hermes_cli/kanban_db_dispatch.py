@@ -1615,6 +1615,9 @@ def _apply_default_assignee(
                 conn, task_id, "assigned",
                 {"assignee": assignee, "source": "kanban.default_assignee"},
             )
+            _kb.revoke_ready_authorization_in_txn(
+                conn, task_id, changed_fields=("assignee",),
+            )
     except Exception:
         _kb._log.debug(
             "kanban dispatch: failed to apply default_assignee=%r to task %s",
