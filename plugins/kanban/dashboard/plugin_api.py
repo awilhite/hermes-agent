@@ -645,11 +645,20 @@ def _patch_status(
                     "message": "Only an interactive dashboard owner can authorize Ready.",
                 },
             )
-        ok = _set_status_direct(
-            conn, task_id, "ready", authorize=True,
-            authorization_actor=authorization_actor,
-            authorization_source=authorization_source,
-        )
+        try:
+            ok = _set_status_direct(
+                conn, task_id, "ready", authorize=True,
+                authorization_actor=authorization_actor,
+                authorization_source=authorization_source,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "ready_authorization_unverifiable",
+                    "reason": str(exc),
+                },
+            ) from exc
     elif s == "archived":
         ok = kanban_db.archive_task(conn, task_id)
     else:

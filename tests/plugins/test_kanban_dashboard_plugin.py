@@ -1267,16 +1267,26 @@ def test_ready_authorization_revokes_on_body_change_and_blocks_claim(client):
 
     with kbc.connect_closing() as conn:
         row = conn.execute(
-            "SELECT status, ready_authorization_digest, ready_authorized_by "
+            "SELECT status, ready_authorization_digest, ready_authorized_by, "
+            "ready_authorization_event_id "
             "FROM tasks WHERE id = ?", (task_id,),
         ).fetchone()
         assert row["status"] == "ready"
         assert len(row["ready_authorization_digest"]) == 64
         assert row["ready_authorized_by"] == "local-dashboard-owner"
-        assert conn.execute(
-            "SELECT COUNT(*) FROM task_events WHERE task_id = ? AND kind = 'ready_authorized'",
+        event = conn.execute(
+            "SELECT id, payload, created_at FROM task_events "
+            "WHERE task_id = ? AND kind = 'ready_authorized'",
             (task_id,),
-        ).fetchone()[0] == 1
+        ).fetchone()
+        payload = json.loads(event["payload"])
+        assert event["id"] == row["ready_authorization_event_id"]
+        assert payload == {
+            "digest": row["ready_authorization_digest"],
+            "actor": "local-dashboard-owner",
+            "source": "owner-loopback-session",
+            "authorized_at": event["created_at"],
+        }
 
     changed = client.patch(
         f"/api/plugins/kanban/tasks/{task_id}", json={"body": "changed after approval"},
@@ -1321,6 +1331,42 @@ def test_service_token_cannot_mint_ready_authorization(service_client):
             (task_id,),
         ).fetchone()
         assert tuple(row) == ("todo", None)
+
+
+def test_unverifiable_packet_rolls_back_ready_status_and_event(client):
+    _enable_ready_authorization()
+    task_id = client.post(
+        "/api/plugins/kanban/tasks", json={"title": "Missing attachment"},
+    ).json()["task"]["id"]
+    assert client.patch(
+        f"/api/plugins/kanban/tasks/{task_id}", json={"status": "todo"},
+    ).status_code == 200
+    with kbc.connect_closing() as conn:
+        attachment_id = kb.store_attachment_bytes(
+            conn, task_id, "missing.txt", b"approved", content_type="text/plain",
+        )
+        stored_path = Path(kb.get_attachment(conn, attachment_id).stored_path)
+    stored_path.unlink()
+
+    response = client.patch(
+        f"/api/plugins/kanban/tasks/{task_id}", json={"status": "ready"},
+    )
+    assert response.status_code == 409
+    assert response.json()["detail"] == {
+        "code": "ready_authorization_unverifiable",
+        "reason": "attachment_unreadable",
+    }
+    with kbc.connect_closing() as conn:
+        row = conn.execute(
+            "SELECT status, ready_authorization_digest FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+        assert tuple(row) == ("todo", None)
+        assert conn.execute(
+            "SELECT COUNT(*) FROM task_events "
+            "WHERE task_id = ? AND kind = 'ready_authorized'",
+            (task_id,),
+        ).fetchone()[0] == 0
 
 
 def test_claim_rejects_out_of_band_attachment_change(client, tmp_path):

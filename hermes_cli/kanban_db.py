@@ -2118,7 +2118,18 @@ def authorize_ready_in_txn(
     cur = conn.execute(
         "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
         "VALUES (?, NULL, 'ready_authorized', ?, ?)",
-        (task_id, _json_or_null({"digest": digest, "actor": actor, "source": source}), now),
+        (
+            task_id,
+            _json_or_null(
+                {
+                    "digest": digest,
+                    "actor": actor,
+                    "source": source,
+                    "authorized_at": now,
+                }
+            ),
+            now,
+        ),
     )
     conn.execute(
         "UPDATE tasks SET ready_authorization_digest = ?, ready_authorized_at = ?, "
