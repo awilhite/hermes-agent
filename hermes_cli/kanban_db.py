@@ -12,6 +12,7 @@ locks). Schema: tasks, task_links, task_comments, task_events, task_runs, attach
 from __future__ import annotations
 
 import contextlib
+import hmac
 import json
 import os
 import re
@@ -2266,26 +2267,53 @@ def claim_task(
     with write_txn(conn):
         if ready_authorization_required(board):
             receipt = conn.execute(
-                "SELECT ready_authorization_digest FROM tasks WHERE id = ?", (task_id,),
+                "SELECT status, ready_authorization_digest, ready_authorization_event_id "
+                "FROM tasks WHERE id = ?", (task_id,),
             ).fetchone()
-            try:
-                current_digest = ready_authorization_digest(conn, task_id)
-            except (OSError, ValueError) as exc:
-                current_digest = None
-                reason = "authorization_unverifiable"
-                detail = type(exc).__name__
-            else:
-                reason = "authorization_required" if not receipt or not receipt[0] else "authorization_stale"
+            if receipt is None or receipt["status"] != "ready":
+                return None
+            packet = compute_ready_packet_digest(conn, task_id)
+            stored_digest = receipt["ready_authorization_digest"]
+            if not stored_digest:
+                reason = "authorization_required"
                 detail = None
-            if not receipt or not receipt[0] or receipt[0] != current_digest:
+            elif packet.digest is None:
+                reason = "authorization_unverifiable"
+                detail = packet.reason
+            elif not hmac.compare_digest(stored_digest, packet.digest):
+                reason = "authorization_stale"
+                detail = None
+            else:
+                reason = None
+                detail = None
+            if reason is not None:
                 conn.execute(
                     "UPDATE tasks SET status = 'todo', ready_authorization_digest = NULL, "
                     "ready_authorized_at = NULL, ready_authorized_by = NULL, "
                     "ready_authorization_source = NULL, ready_authorization_event_id = NULL, "
                     "ready_authorization_needed = 1 WHERE id = ? AND status = 'ready'", (task_id,),
                 )
-                _append_event(conn, task_id, "claim_rejected", {"reason": reason, "detail": detail})
+                _append_event(
+                    conn,
+                    task_id,
+                    "claim_rejected",
+                    {
+                        "reason": reason,
+                        "detail": detail,
+                        "stored_digest": stored_digest,
+                        "observed_digest": packet.digest,
+                        "ready_authorization_event_id": receipt[
+                            "ready_authorization_event_id"
+                        ],
+                    },
+                )
                 return None
+            authorization_evidence = {
+                "ready_authorization_digest": stored_digest,
+                "ready_authorization_event_id": receipt["ready_authorization_event_id"],
+            }
+        else:
+            authorization_evidence = None
         # Single enforcement point: never ready -> running with an undone
         # parent, whichever writer set 'ready'. Demote to 'todo';
         # recompute_ready re-promotes when the parents finish.
@@ -2300,7 +2328,15 @@ def claim_task(
         _reclaim_dangling_run(
             conn, task_id, statuses=("ready",), now=now, note="invariant recovery on re-claim",
         )
-        run_id = _claim_and_open_run(conn, task_id, "ready", lock, expires, now)
+        run_id = _claim_and_open_run(
+            conn,
+            task_id,
+            "ready",
+            lock,
+            expires,
+            now,
+            event_extra=authorization_evidence,
+        )
         if run_id is None:
             return None
         claimed = get_task(conn, task_id)

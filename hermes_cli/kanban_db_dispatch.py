@@ -1548,7 +1548,10 @@ def _dispatch_lane_task(
         _count_spawn(assignee)
         return True
     claim = _kb.claim_review_task if lane == "review" else _kb.claim_task
-    claimed = claim(conn, task_id, ttl_seconds=ttl_seconds)
+    claim_kwargs = {"ttl_seconds": ttl_seconds}
+    if lane == "ready":
+        claim_kwargs["board"] = board or _kb.get_current_board()
+    claimed = claim(conn, task_id, **claim_kwargs)
     if claimed is None:
         return False
     try:

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-import sqlite3
+import concurrent.futures
 import json
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -235,3 +236,96 @@ def test_attachment_add_and_delete_each_revoke_authorization(kanban_home):
         ]
     assert len(payloads) == 2
     assert all(payload["changed_fields"] == ["attachments"] for payload in payloads)
+
+
+def _enable_ready_authorization(board="default"):
+    kb.write_board_metadata(board, ready_authorization_required=True)
+
+
+def test_missing_authorization_rejects_before_run(kanban_home):
+    _enable_ready_authorization()
+    with kbc.connect_closing() as conn:
+        task_id = kb.create_task(conn, title="Not approved", assignee="worker")
+        assert kb.claim_task(conn, task_id, board="default") is None
+        row = conn.execute(
+            "SELECT status, ready_authorization_needed FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+        runs = conn.execute(
+            "SELECT COUNT(*) FROM task_runs WHERE task_id = ?", (task_id,),
+        ).fetchone()[0]
+        event = conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? "
+            "AND kind = 'claim_rejected' ORDER BY id DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+    assert tuple(row) == ("todo", 1)
+    assert runs == 0
+    assert json.loads(event["payload"])["reason"] == "authorization_required"
+
+
+def test_accepted_claim_links_to_exact_authorization_event(kanban_home):
+    _enable_ready_authorization()
+    with kbc.connect_closing() as conn:
+        task_id = _create_authorized_task(conn, assignee="worker")
+        receipt = conn.execute(
+            "SELECT ready_authorization_digest, ready_authorization_event_id "
+            "FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()
+        assert kb.claim_task(conn, task_id, board="default") is not None
+        claimed = conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'claimed'",
+            (task_id,),
+        ).fetchone()
+    payload = json.loads(claimed["payload"])
+    assert payload["ready_authorization_digest"] == receipt["ready_authorization_digest"]
+    assert payload["ready_authorization_event_id"] == receipt["ready_authorization_event_id"]
+
+
+def test_two_claimers_create_one_run_and_one_claim_event(kanban_home):
+    _enable_ready_authorization()
+    with kbc.connect_closing() as conn:
+        task_id = _create_authorized_task(conn, assignee="worker")
+
+    def claim_once(index):
+        with kbc.connect_closing() as thread_conn:
+            return kb.claim_task(
+                thread_conn, task_id, board="default", claimer=f"worker:{index}",
+            ) is not None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(claim_once, range(2)))
+    with kbc.connect_closing() as conn:
+        runs = conn.execute(
+            "SELECT COUNT(*) FROM task_runs WHERE task_id = ?", (task_id,),
+        ).fetchone()[0]
+        claims = conn.execute(
+            "SELECT COUNT(*) FROM task_events WHERE task_id = ? AND kind = 'claimed'",
+            (task_id,),
+        ).fetchone()[0]
+    assert sum(results) == 1
+    assert runs == 1
+    assert claims == 1
+
+
+def test_stale_packet_never_invokes_worker_launcher(kanban_home, monkeypatch):
+    _enable_ready_authorization()
+    with kbc.connect_closing() as conn:
+        task_id = _create_authorized_task(conn, assignee="worker")
+        conn.execute("UPDATE tasks SET body = 'out-of-band change' WHERE id = ?", (task_id,))
+        conn.commit()
+        spawned = []
+        monkeypatch.setattr(kbd, "_profile_exists_fn", lambda: None)
+        monkeypatch.setattr(kbd, "_system_memory_sample", lambda: {})
+        result = kbd.dispatch_once(
+            conn,
+            board="default",
+            spawn_fn=lambda task, workspace: spawned.append(task.id),
+            reconcile_orphans=False,
+        )
+        runs = conn.execute(
+            "SELECT COUNT(*) FROM task_runs WHERE task_id = ?", (task_id,),
+        ).fetchone()[0]
+    assert spawned == []
+    assert result.spawned == []
+    assert runs == 0
