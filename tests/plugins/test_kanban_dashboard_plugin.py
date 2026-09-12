@@ -1232,3 +1232,91 @@ def test_specify_happy_path(client, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
+def _enable_ready_authorization():
+    path = kb.board_metadata_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"ready_authorization_required": True}), encoding="utf-8")
+
+
+def test_ready_authorization_revokes_on_body_change_and_blocks_claim(client):
+    _enable_ready_authorization()
+    task = client.post(
+        "/api/plugins/kanban/tasks", json={"title": "Exact packet", "body": "approved"},
+    ).json()["task"]
+    task_id = task["id"]
+    assert client.patch(f"/api/plugins/kanban/tasks/{task_id}", json={"status": "todo"}).status_code == 200
+    ready = client.patch(f"/api/plugins/kanban/tasks/{task_id}", json={"status": "ready"})
+    assert ready.status_code == 200, ready.text
+
+    with kbc.connect_closing() as conn:
+        row = conn.execute(
+            "SELECT status, ready_authorization_digest, ready_authorized_by "
+            "FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()
+        assert row["status"] == "ready"
+        assert len(row["ready_authorization_digest"]) == 64
+        assert row["ready_authorized_by"] == "local-dashboard-owner"
+        assert conn.execute(
+            "SELECT COUNT(*) FROM task_events WHERE task_id = ? AND kind = 'ready_authorized'",
+            (task_id,),
+        ).fetchone()[0] == 1
+
+    changed = client.patch(
+        f"/api/plugins/kanban/tasks/{task_id}", json={"body": "changed after approval"},
+    )
+    assert changed.status_code == 200, changed.text
+    assert changed.json()["task"]["status"] == "todo"
+
+    with kbc.connect_closing() as conn:
+        row = conn.execute(
+            "SELECT ready_authorization_digest, ready_authorization_needed FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+        assert row["ready_authorization_digest"] is None
+        assert row["ready_authorization_needed"] == 1
+        before_runs = conn.execute(
+            "SELECT COUNT(*) FROM task_runs WHERE task_id = ?", (task_id,),
+        ).fetchone()[0]
+        assert kb.claim_task(conn, task_id, board=kb.DEFAULT_BOARD) is None
+        after_runs = conn.execute(
+            "SELECT COUNT(*) FROM task_runs WHERE task_id = ?", (task_id,),
+        ).fetchone()[0]
+        assert after_runs == before_runs == 0
+
+
+def test_claim_rejects_out_of_band_attachment_change(client, tmp_path):
+    _enable_ready_authorization()
+    task_id = client.post(
+        "/api/plugins/kanban/tasks", json={"title": "Attachment packet"},
+    ).json()["task"]["id"]
+    assert client.patch(f"/api/plugins/kanban/tasks/{task_id}", json={"status": "todo"}).status_code == 200
+    with kbc.connect_closing() as conn:
+        attachment_id = kb.store_attachment_bytes(
+            conn, task_id, "fixture.txt", b"approved-bytes", content_type="text/plain",
+        )
+        stored_path = Path(kb.get_attachment(conn, attachment_id).stored_path)
+    assert client.patch(f"/api/plugins/kanban/tasks/{task_id}", json={"status": "ready"}).status_code == 200
+    stored_path.write_bytes(b"changed!-bytes")
+
+    with kbc.connect_closing() as conn:
+        assert kb.claim_task(conn, task_id, board=kb.DEFAULT_BOARD) is None
+        row = conn.execute(
+            "SELECT status, ready_authorization_needed FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()
+        assert tuple(row) == ("todo", 1)
+        assert conn.execute(
+            "SELECT COUNT(*) FROM task_runs WHERE task_id = ?", (task_id,),
+        ).fetchone()[0] == 0
+
+
+def test_legacy_board_claim_is_unchanged(client):
+    task_id = client.post(
+        "/api/plugins/kanban/tasks", json={"title": "Legacy claim"},
+    ).json()["task"]["id"]
+    with kbc.connect_closing() as conn:
+        claimed = kb.claim_task(conn, task_id, board=kb.DEFAULT_BOARD)
+        assert claimed is not None
+        assert claimed.status == "running"
+        assert conn.execute(
+            "SELECT COUNT(*) FROM task_runs WHERE task_id = ?", (task_id,),
+        ).fetchone()[0] == 1

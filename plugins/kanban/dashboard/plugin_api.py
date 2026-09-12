@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
 from fastapi import (
-    APIRouter, File, Form, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect, status as http_status)
+    APIRouter, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect, status as http_status)
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
@@ -597,11 +597,21 @@ _OVERRIDE_OPS = (
 )
 
 
-def _patch_status(conn, task_id: str, payload: UpdateTaskBody, review_assignee_deferred: bool) -> None:
+def _patch_status(
+    conn, task_id: str, payload: UpdateTaskBody, review_assignee_deferred: bool, *,
+    board: Optional[str] = None, authorization_actor: str = "local-dashboard-owner",
+    authorization_source: str = "loopback-session-token",
+) -> None:
     """PATCH status phase: 400 on a rejected verb, 409 when the transition is refused
     (naming the blocking parent(s) for ``ready`` so the UI renders an actionable toast)."""
     s = payload.status
-    if s == "archived":
+    if s == "ready" and kanban_db.ready_authorization_required(board):
+        ok = _set_status_direct(
+            conn, task_id, "ready", authorize=True,
+            authorization_actor=authorization_actor,
+            authorization_source=authorization_source,
+        )
+    elif s == "archived":
         ok = kanban_db.archive_task(conn, task_id)
     else:
         with _map_errors(400, _StatusRejected):
@@ -635,12 +645,15 @@ def _patch_title_body(conn, task_id: str, payload: UpdateTaskBody, board: Option
         conn.execute(
             "INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'edited', NULL, ?)",
             (task_id, int(time.time())))
+        kanban_db.revoke_ready_authorization_in_txn(conn, task_id, reason="title_or_body_changed")
     kanban_db.notify_task_updated(
         conn, task_id, [f for f in ("title", "body") if getattr(payload, f) is not None], board=board)
 
 
 @router.patch("/tasks/{task_id}")
-def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Query(None)):
+def update_task(
+    task_id: str, payload: UpdateTaskBody, request: Request, board: Optional[str] = Query(None),
+):
     with _board_conn(board) as (board, conn):
         _require_task(conn, task_id)
         # For a combined assignee+review patch, request_review must capture the
@@ -650,7 +663,16 @@ def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Qu
             with _map_errors(409, RuntimeError):
                 _require_ok(kanban_db.assign_task(conn, task_id, payload.assignee or None))
         if payload.status is not None:
-            _patch_status(conn, task_id, payload, review_assignee_deferred)
+            session = getattr(request.state, "session", None)
+            actor = (
+                f"{session.provider}:{session.user_id}" if session is not None
+                else "local-dashboard-owner"
+            )
+            source = "interactive-session" if session is not None else "loopback-session-token"
+            _patch_status(
+                conn, task_id, payload, review_assignee_deferred, board=board,
+                authorization_actor=actor, authorization_source=source,
+            )
         for wanted, apply, _refused in _OVERRIDE_OPS:
             if wanted(payload):
                 with _map_errors(400, ValueError, RuntimeError):
@@ -687,7 +709,11 @@ def _parents_blocking_ready(conn: sqlite3.Connection, task_id: str) -> list:
     return [{"id": r["id"], "title": r["title"], "status": r["status"]} for r in rows]
 
 
-def _set_status_direct(conn: sqlite3.Connection, task_id: str, new_status: str) -> bool:
+def _set_status_direct(
+    conn: sqlite3.Connection, task_id: str, new_status: str, *, authorize: bool = False,
+    authorization_actor: str = "local-dashboard-owner",
+    authorization_source: str = "loopback-session-token",
+) -> bool:
     """Direct status write for drag-drop moves without a structured verb (todo<->ready,
     running<->ready) + a ``status`` event. Leaving ``running`` closes the run as 'reclaimed'
     so attempt history isn't orphaned; the worker is killed only AFTER the txn commits."""
@@ -726,6 +752,10 @@ def _set_status_direct(conn: sqlite3.Connection, task_id: str, new_status: str) 
         conn.execute(
             "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) VALUES (?, ?, 'status', ?, ?)",
             (task_id, run_id, json.dumps({"status": effective_status, "requested_status": new_status}), int(time.time())))
+        if authorize and effective_status == "ready":
+            kanban_db.authorize_ready_in_txn(
+                conn, task_id, actor=authorization_actor, source=authorization_source,
+            )
         if reopening_satisfied_parent:
             # Domain-layer invalidation composes via a savepoint inside our txn and hands
             # back worker terminations to perform post-commit.

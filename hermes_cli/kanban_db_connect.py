@@ -813,6 +813,12 @@ _LATER_TASK_COLUMNS = (
     # Typed block reason (VALID_BLOCK_KINDS); NULL = generic human blocker.
     ("block_kind", "block_kind TEXT"),
     ("block_recurrences", "block_recurrences INTEGER NOT NULL DEFAULT 0"),
+    ("ready_authorization_digest", "ready_authorization_digest TEXT"),
+    ("ready_authorized_at", "ready_authorized_at INTEGER"),
+    ("ready_authorized_by", "ready_authorized_by TEXT"),
+    ("ready_authorization_source", "ready_authorization_source TEXT"),
+    ("ready_authorization_event_id", "ready_authorization_event_id INTEGER"),
+    ("ready_authorization_needed", "ready_authorization_needed INTEGER NOT NULL DEFAULT 0"),
 )
 
 _NOTIFY_SUB_COLUMNS = (

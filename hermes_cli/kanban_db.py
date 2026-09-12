@@ -12,6 +12,7 @@ locks). Schema: tasks, task_links, task_comments, task_events, task_runs, attach
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -942,6 +943,12 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- successful completion — NOT on unblock (resetting on unblock is exactly
     -- the amnesia that let the loop run unbounded).
     block_recurrences    INTEGER NOT NULL DEFAULT 0
+    ,ready_authorization_digest TEXT
+    ,ready_authorized_at INTEGER
+    ,ready_authorized_by TEXT
+    ,ready_authorization_source TEXT
+    ,ready_authorization_event_id INTEGER
+    ,ready_authorization_needed INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS task_links (
@@ -2021,12 +2028,14 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int = None) -> int:
     promoted = 0
     with write_txn(conn):
         todo_rows = conn.execute(
-            "SELECT id, status, consecutive_failures, max_retries "
+            "SELECT id, status, consecutive_failures, max_retries, ready_authorization_needed "
             "FROM tasks WHERE status IN ('todo', 'blocked')"
         ).fetchall()
         for row in todo_rows:
             task_id = row["id"]
             cur_status = row["status"]
+            if int(row["ready_authorization_needed"] or 0):
+                continue
             if cur_status == "blocked" and _has_sticky_block(conn, task_id):
                 # Explicit human-intervention block; only ``unblock_task`` may exit it.
                 continue
@@ -2080,6 +2089,82 @@ def _parents_satisfied(conn: sqlite3.Connection, task_id: str) -> bool:
     ).fetchone() is None
 
 
+def ready_authorization_required(board: Optional[str] = None) -> bool:
+    """Whether this board requires an exact-packet receipt before claim."""
+    return bool(read_board_metadata(board).get("ready_authorization_required", False))
+
+
+def ready_authorization_digest(conn: sqlite3.Connection, task_id: str) -> str:
+    """Canonical digest of the execution-bearing subset used by the spike."""
+    task = conn.execute(
+        "SELECT title, body, assignee, tenant, project_id, workspace_kind, workspace_path, "
+        "skills, model_override, provider_override, reasoning_effort, max_runtime_seconds, "
+        "max_retries, goal_mode, goal_max_turns, workflow_template_id, current_step_key "
+        "FROM tasks WHERE id = ?", (task_id,),
+    ).fetchone()
+    if task is None:
+        raise ValueError(f"task {task_id} not found")
+    parents = [r["parent_id"] for r in conn.execute(
+        "SELECT parent_id FROM task_links WHERE child_id = ? ORDER BY parent_id", (task_id,),
+    ).fetchall()]
+    attachments = []
+    for row in conn.execute(
+        "SELECT id, filename, stored_path, content_type, size FROM task_attachments "
+        "WHERE task_id = ? ORDER BY id", (task_id,),
+    ).fetchall():
+        path = Path(row["stored_path"])
+        data = path.read_bytes()
+        attachments.append({
+            "id": int(row["id"]), "filename": row["filename"],
+            "content_type": row["content_type"], "size": int(row["size"]),
+            "sha256": hashlib.sha256(data).hexdigest(),
+        })
+    packet = {"task": {key: task[key] for key in task.keys()}, "parents": parents,
+              "attachments": attachments}
+    raw = json.dumps(packet, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def authorize_ready_in_txn(
+    conn: sqlite3.Connection, task_id: str, *, actor: str, source: str,
+) -> str:
+    """Write the current receipt and append-only evidence inside the caller's txn."""
+    digest = ready_authorization_digest(conn, task_id)
+    now = int(time.time())
+    cur = conn.execute(
+        "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
+        "VALUES (?, NULL, 'ready_authorized', ?, ?)",
+        (task_id, _json_or_null({"digest": digest, "actor": actor, "source": source}), now),
+    )
+    conn.execute(
+        "UPDATE tasks SET ready_authorization_digest = ?, ready_authorized_at = ?, "
+        "ready_authorized_by = ?, ready_authorization_source = ?, "
+        "ready_authorization_event_id = ?, ready_authorization_needed = 0 WHERE id = ?",
+        (digest, now, actor, source, int(cur.lastrowid), task_id),
+    )
+    return digest
+
+
+def revoke_ready_authorization_in_txn(
+    conn: sqlite3.Connection, task_id: str, *, reason: str,
+) -> bool:
+    """Clear a current receipt and hold a Ready card for deliberate re-approval."""
+    row = conn.execute(
+        "SELECT status, ready_authorization_digest FROM tasks WHERE id = ?", (task_id,),
+    ).fetchone()
+    if row is None or not row["ready_authorization_digest"]:
+        return False
+    conn.execute(
+        "UPDATE tasks SET status = CASE WHEN status = 'ready' THEN 'todo' ELSE status END, "
+        "ready_authorization_digest = NULL, ready_authorized_at = NULL, "
+        "ready_authorized_by = NULL, ready_authorization_source = NULL, "
+        "ready_authorization_event_id = NULL, ready_authorization_needed = 1 WHERE id = ?",
+        (task_id,),
+    )
+    _append_event(conn, task_id, "authorization_revoked", {"reason": reason})
+    return True
+
+
 def _claim_and_open_run(
     conn: sqlite3.Connection, task_id: str, source_status: str, lock: str, expires: int, now: int,
     *, event_extra: Optional[dict] = None,
@@ -2129,7 +2214,7 @@ def _claim_and_open_run(
 
 def claim_task(
     conn: sqlite3.Connection, task_id: str, *, ttl_seconds: Optional[int] = None,
-    claimer: Optional[str] = None,
+    claimer: Optional[str] = None, board: Optional[str] = None,
 ) -> Optional[Task]:
     """Atomically transition ``ready -> running``.
 
@@ -2140,6 +2225,28 @@ def claim_task(
     lock = claimer or _claimer_id()
     expires = now + _resolve_claim_ttl_seconds(ttl_seconds)
     with write_txn(conn):
+        if ready_authorization_required(board):
+            receipt = conn.execute(
+                "SELECT ready_authorization_digest FROM tasks WHERE id = ?", (task_id,),
+            ).fetchone()
+            try:
+                current_digest = ready_authorization_digest(conn, task_id)
+            except (OSError, ValueError) as exc:
+                current_digest = None
+                reason = "authorization_unverifiable"
+                detail = type(exc).__name__
+            else:
+                reason = "authorization_required" if not receipt or not receipt[0] else "authorization_stale"
+                detail = None
+            if not receipt or not receipt[0] or receipt[0] != current_digest:
+                conn.execute(
+                    "UPDATE tasks SET status = 'todo', ready_authorization_digest = NULL, "
+                    "ready_authorized_at = NULL, ready_authorized_by = NULL, "
+                    "ready_authorization_source = NULL, ready_authorization_event_id = NULL, "
+                    "ready_authorization_needed = 1 WHERE id = ? AND status = 'ready'", (task_id,),
+                )
+                _append_event(conn, task_id, "claim_rejected", {"reason": reason, "detail": detail})
+                return None
         # Single enforcement point: never ready -> running with an undone
         # parent, whichever writer set 'ready'. Demote to 'todo';
         # recompute_ready re-promotes when the parents finish.
