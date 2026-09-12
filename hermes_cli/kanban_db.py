@@ -12,7 +12,6 @@ locks). Schema: tasks, task_links, task_comments, task_events, task_runs, attach
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import json
 import os
 import re
@@ -28,6 +27,8 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from toolsets import get_toolset_names
+
+from hermes_cli.kanban_ready_authorization import compute_ready_packet_digest
 
 _log = logging.getLogger(__name__)
 
@@ -2095,34 +2096,11 @@ def ready_authorization_required(board: Optional[str] = None) -> bool:
 
 
 def ready_authorization_digest(conn: sqlite3.Connection, task_id: str) -> str:
-    """Canonical digest of the execution-bearing subset used by the spike."""
-    task = conn.execute(
-        "SELECT title, body, assignee, tenant, project_id, workspace_kind, workspace_path, "
-        "skills, model_override, provider_override, reasoning_effort, max_runtime_seconds, "
-        "max_retries, goal_mode, goal_max_turns, workflow_template_id, current_step_key "
-        "FROM tasks WHERE id = ?", (task_id,),
-    ).fetchone()
-    if task is None:
-        raise ValueError(f"task {task_id} not found")
-    parents = [r["parent_id"] for r in conn.execute(
-        "SELECT parent_id FROM task_links WHERE child_id = ? ORDER BY parent_id", (task_id,),
-    ).fetchall()]
-    attachments = []
-    for row in conn.execute(
-        "SELECT id, filename, stored_path, content_type, size FROM task_attachments "
-        "WHERE task_id = ? ORDER BY id", (task_id,),
-    ).fetchall():
-        path = Path(row["stored_path"])
-        data = path.read_bytes()
-        attachments.append({
-            "id": int(row["id"]), "filename": row["filename"],
-            "content_type": row["content_type"], "size": int(row["size"]),
-            "sha256": hashlib.sha256(data).hexdigest(),
-        })
-    packet = {"task": {key: task[key] for key in task.keys()}, "parents": parents,
-              "attachments": attachments}
-    raw = json.dumps(packet, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    """Compatibility wrapper returning the verified canonical packet digest."""
+    result = compute_ready_packet_digest(conn, task_id)
+    if result.digest is None:
+        raise ValueError(result.reason or "packet_unverifiable")
+    return result.digest
 
 
 def authorize_ready_in_txn(
