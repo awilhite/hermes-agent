@@ -18,7 +18,7 @@ import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
@@ -42,6 +42,36 @@ log = logging.getLogger(__name__)
 router = APIRouter()
 
 _BOARD_Q = Query(None, description="Kanban board slug (omit for current)")
+
+
+@dataclass(frozen=True)
+class DashboardPrincipal:
+    """Truthful provenance for a dashboard status transition."""
+
+    actor: str
+    source: str
+    can_authorize_ready: bool
+
+
+def _ready_authorization_principal(request: Request) -> DashboardPrincipal:
+    session = getattr(request.state, "session", None)
+    if session is not None:
+        return DashboardPrincipal(
+            actor=f"{session.provider}:{session.user_id}",
+            source="interactive-session",
+            can_authorize_ready=True,
+        )
+    if getattr(request.state, "token_authenticated", False):
+        principal = getattr(request.state, "token_principal", None)
+        actor = getattr(principal, "principal", None) or "service-token"
+        return DashboardPrincipal(str(actor), "service-token", False)
+    if not getattr(request.app.state, "auth_required", False):
+        return DashboardPrincipal(
+            actor="local-dashboard-owner",
+            source="owner-loopback-session",
+            can_authorize_ready=True,
+        )
+    return DashboardPrincipal("unknown", "unauthenticated", False)
 
 
 # --- Connection / board helpers ---------------------------------------------
@@ -600,12 +630,21 @@ _OVERRIDE_OPS = (
 def _patch_status(
     conn, task_id: str, payload: UpdateTaskBody, review_assignee_deferred: bool, *,
     board: Optional[str] = None, authorization_actor: str = "local-dashboard-owner",
-    authorization_source: str = "loopback-session-token",
+    authorization_source: str = "owner-loopback-session",
+    can_authorize_ready: bool = True,
 ) -> None:
     """PATCH status phase: 400 on a rejected verb, 409 when the transition is refused
     (naming the blocking parent(s) for ``ready`` so the UI renders an actionable toast)."""
     s = payload.status
     if s == "ready" and kanban_db.ready_authorization_required(board):
+        if not can_authorize_ready:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "interactive_authorization_required",
+                    "message": "Only an interactive dashboard owner can authorize Ready.",
+                },
+            )
         ok = _set_status_direct(
             conn, task_id, "ready", authorize=True,
             authorization_actor=authorization_actor,
@@ -663,15 +702,12 @@ def update_task(
             with _map_errors(409, RuntimeError):
                 _require_ok(kanban_db.assign_task(conn, task_id, payload.assignee or None))
         if payload.status is not None:
-            session = getattr(request.state, "session", None)
-            actor = (
-                f"{session.provider}:{session.user_id}" if session is not None
-                else "local-dashboard-owner"
-            )
-            source = "interactive-session" if session is not None else "loopback-session-token"
+            principal = _ready_authorization_principal(request)
             _patch_status(
                 conn, task_id, payload, review_assignee_deferred, board=board,
-                authorization_actor=actor, authorization_source=source,
+                authorization_actor=principal.actor,
+                authorization_source=principal.source,
+                can_authorize_ready=principal.can_authorize_ready,
             )
         for wanted, apply, _refused in _OVERRIDE_OPS:
             if wanted(payload):
@@ -712,7 +748,7 @@ def _parents_blocking_ready(conn: sqlite3.Connection, task_id: str) -> list:
 def _set_status_direct(
     conn: sqlite3.Connection, task_id: str, new_status: str, *, authorize: bool = False,
     authorization_actor: str = "local-dashboard-owner",
-    authorization_source: str = "loopback-session-token",
+    authorization_source: str = "owner-loopback-session",
 ) -> bool:
     """Direct status write for drag-drop moves without a structured verb (todo<->ready,
     running<->ready) + a ``status`` event. Leaving ``running`` closes the run as 'reclaimed'
@@ -1278,6 +1314,7 @@ class CreateBoardBody(BaseModel):
     default_workdir: Optional[str] = None
     # Project (id or slug) scoping the board: default_workdir mirrors its primary repo, tasks inherit it.
     project_id: Optional[str] = None
+    ready_authorization_required: bool = False
     switch: bool = False
 
 
@@ -1289,6 +1326,7 @@ class RenameBoardBody(BaseModel):
     # For both fields: ``None`` = leave unchanged; "" = clear; value = validate/resolve + set.
     default_workdir: Optional[str] = None
     project_id: Optional[str] = None
+    ready_authorization_required: Optional[bool] = None
 
 
 # Board transfer exchanges filesystem PATHS, not bytes (same contract as profile export/import):
@@ -1416,7 +1454,9 @@ def create_board_endpoint(payload: CreateBoardBody):
         default_workdir = primary_path
     with _value_error_400():
         meta = kanban_db.create_board(
-            payload.slug, default_workdir=default_workdir, project_id=project_id, **_board_display_kwargs(payload))
+            payload.slug, default_workdir=default_workdir, project_id=project_id,
+            ready_authorization_required=payload.ready_authorization_required,
+            **_board_display_kwargs(payload))
     if payload.switch:
         with _value_error_400():
             kanban_db.set_current_board(meta["slug"])
@@ -1442,7 +1482,9 @@ def rename_board(slug: str, payload: RenameBoardBody):
         else:
             project_id = ""  # clear the scope
     meta = kanban_db.write_board_metadata(
-        normed, default_workdir=default_workdir, project_id=project_id, **_board_display_kwargs(payload))
+        normed, default_workdir=default_workdir, project_id=project_id,
+        ready_authorization_required=payload.ready_authorization_required,
+        **_board_display_kwargs(payload))
     return {"board": _annotate_board_meta(meta)}
 
 

@@ -21,6 +21,7 @@ from fastapi.testclient import TestClient
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
+from hermes_cli.dashboard_auth.base import TokenPrincipal
 
 
 # ---------------------------------------------------------------------------
@@ -58,6 +59,22 @@ def kanban_home(tmp_path, monkeypatch):
 @pytest.fixture
 def client(kanban_home):
     app = FastAPI()
+    app.include_router(_load_plugin_router(), prefix="/api/plugins/kanban")
+    return TestClient(app)
+
+
+@pytest.fixture
+def service_client(kanban_home):
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def attach_service_principal(request, call_next):
+        request.state.token_authenticated = True
+        request.state.token_principal = TokenPrincipal(
+            principal="automation", provider="test", scopes=(),
+        )
+        return await call_next(request)
+
     app.include_router(_load_plugin_router(), prefix="/api/plugins/kanban")
     return TestClient(app)
 
@@ -1282,6 +1299,28 @@ def test_ready_authorization_revokes_on_body_change_and_blocks_claim(client):
             "SELECT COUNT(*) FROM task_runs WHERE task_id = ?", (task_id,),
         ).fetchone()[0]
         assert after_runs == before_runs == 0
+
+
+def test_service_token_cannot_mint_ready_authorization(service_client):
+    _enable_ready_authorization()
+    task_id = service_client.post(
+        "/api/plugins/kanban/tasks", json={"title": "Service-created task"},
+    ).json()["task"]["id"]
+    assert service_client.patch(
+        f"/api/plugins/kanban/tasks/{task_id}", json={"status": "todo"},
+    ).status_code == 200
+
+    response = service_client.patch(
+        f"/api/plugins/kanban/tasks/{task_id}", json={"status": "ready"},
+    )
+    assert response.status_code == 403
+    assert response.json()["detail"]["code"] == "interactive_authorization_required"
+    with kbc.connect_closing() as conn:
+        row = conn.execute(
+            "SELECT status, ready_authorization_digest FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+        assert tuple(row) == ("todo", None)
 
 
 def test_claim_rejects_out_of_band_attachment_change(client, tmp_path):

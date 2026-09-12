@@ -52,6 +52,30 @@ def test_rename_board_keeps_slug(client):
     assert listed["name"] == "Gadget"
 
 
+def test_existing_board_defaults_ready_authorization_off(client):
+    response = client.get("/api/plugins/kanban/boards")
+    assert response.status_code == 200
+    default = next(board for board in response.json()["boards"] if board["slug"] == "default")
+    assert default["ready_authorization_required"] is False
+
+
+def test_board_ready_authorization_policy_round_trips(client):
+    created = client.post(
+        "/api/plugins/kanban/boards",
+        json={"slug": "controlled", "ready_authorization_required": True},
+    )
+    assert created.status_code == 200, created.text
+    assert created.json()["board"]["ready_authorization_required"] is True
+
+    disabled = client.patch(
+        "/api/plugins/kanban/boards/controlled",
+        json={"ready_authorization_required": False},
+    )
+    assert disabled.status_code == 200, disabled.text
+    assert disabled.json()["board"]["ready_authorization_required"] is False
+    assert kb.read_board_metadata("controlled")["ready_authorization_required"] is False
+
+
 def test_delete_board_archives_and_reverts_current(client):
     client.post("/api/plugins/kanban/boards", json={"slug": "widget", "name": "Widget"})
     client.post("/api/plugins/kanban/tasks?board=widget", json={"title": "do the thing"})
