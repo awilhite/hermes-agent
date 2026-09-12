@@ -16,6 +16,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db_connect as kbc
 
 
 def _load_plugin_router():
@@ -74,6 +75,50 @@ def test_board_ready_authorization_policy_round_trips(client):
     assert disabled.status_code == 200, disabled.text
     assert disabled.json()["board"]["ready_authorization_required"] is False
     assert kb.read_board_metadata("controlled")["ready_authorization_required"] is False
+
+
+def test_policy_toggle_never_revives_old_authority_and_releases_disabled_hold(client):
+    client.post("/api/plugins/kanban/boards", json={"slug": "toggle"})
+    task = client.post(
+        "/api/plugins/kanban/tasks?board=toggle",
+        json={"title": "Existing ready task", "assignee": "worker"},
+    ).json()["task"]
+
+    enabled = client.patch(
+        "/api/plugins/kanban/boards/toggle",
+        json={"ready_authorization_required": True},
+    )
+    assert enabled.status_code == 200, enabled.text
+    with kbc.connect_closing(board="toggle") as conn:
+        held = conn.execute(
+            "SELECT status, ready_authorization_digest, ready_authorization_needed "
+            "FROM tasks WHERE id = ?", (task["id"],),
+        ).fetchone()
+    assert tuple(held) == ("todo", None, 1)
+
+    disabled = client.patch(
+        "/api/plugins/kanban/boards/toggle",
+        json={"ready_authorization_required": False},
+    )
+    assert disabled.status_code == 200, disabled.text
+    with kbc.connect_closing(board="toggle") as conn:
+        released = conn.execute(
+            "SELECT status, ready_authorization_digest, ready_authorization_needed "
+            "FROM tasks WHERE id = ?", (task["id"],),
+        ).fetchone()
+    assert tuple(released) == ("ready", None, 0)
+
+    reenabled = client.patch(
+        "/api/plugins/kanban/boards/toggle",
+        json={"ready_authorization_required": True},
+    )
+    assert reenabled.status_code == 200, reenabled.text
+    with kbc.connect_closing(board="toggle") as conn:
+        held_again = conn.execute(
+            "SELECT status, ready_authorization_digest, ready_authorization_needed "
+            "FROM tasks WHERE id = ?", (task["id"],),
+        ).fetchone()
+    assert tuple(held_again) == ("todo", None, 1)
 
 
 def test_delete_board_archives_and_reverts_current(client):

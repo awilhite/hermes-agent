@@ -2136,6 +2136,68 @@ def ready_authorization_required(board: Optional[str] = None) -> bool:
     return bool(read_board_metadata(board).get("ready_authorization_required", False))
 
 
+def apply_ready_authorization_policy(
+    conn: sqlite3.Connection, *, enabled: bool,
+) -> None:
+    """Reconcile live task state after the board policy is toggled."""
+    with write_txn(conn):
+        if enabled:
+            rows = conn.execute(
+                "SELECT id, ready_authorization_digest, ready_authorization_event_id "
+                "FROM tasks WHERE status = 'ready' OR ready_authorization_digest IS NOT NULL"
+            ).fetchall()
+            for row in rows:
+                conn.execute(
+                    "UPDATE tasks SET status = CASE WHEN status = 'ready' THEN 'todo' ELSE status END, "
+                    "ready_authorization_digest = NULL, ready_authorized_at = NULL, "
+                    "ready_authorized_by = NULL, ready_authorization_source = NULL, "
+                    "ready_authorization_event_id = NULL, ready_authorization_needed = 1 "
+                    "WHERE id = ?",
+                    (row["id"],),
+                )
+                _append_event(
+                    conn,
+                    row["id"],
+                    "authorization_revoked",
+                    {
+                        "reason": "board_policy_enabled_requires_authorization",
+                        "changed_fields": ["board_policy"],
+                        "prior_digest": row["ready_authorization_digest"],
+                        "prior_authorization_event_id": row[
+                            "ready_authorization_event_id"
+                        ],
+                    },
+                )
+        else:
+            rows = conn.execute(
+                "SELECT id, ready_authorization_digest, ready_authorization_event_id "
+                "FROM tasks WHERE ready_authorization_needed = 1 "
+                "OR ready_authorization_digest IS NOT NULL"
+            ).fetchall()
+            for row in rows:
+                conn.execute(
+                    "UPDATE tasks SET ready_authorization_digest = NULL, "
+                    "ready_authorized_at = NULL, ready_authorized_by = NULL, "
+                    "ready_authorization_source = NULL, ready_authorization_event_id = NULL, "
+                    "ready_authorization_needed = 0 WHERE id = ?",
+                    (row["id"],),
+                )
+                _append_event(
+                    conn,
+                    row["id"],
+                    "authorization_requirement_cleared",
+                    {
+                        "reason": "board_policy_disabled",
+                        "prior_digest": row["ready_authorization_digest"],
+                        "prior_authorization_event_id": row[
+                            "ready_authorization_event_id"
+                        ],
+                    },
+                )
+    if not enabled:
+        recompute_ready(conn)
+
+
 def ready_authorization_digest(conn: sqlite3.Connection, task_id: str) -> str:
     """Compatibility wrapper returning the verified canonical packet digest."""
     result = compute_ready_packet_digest(conn, task_id)

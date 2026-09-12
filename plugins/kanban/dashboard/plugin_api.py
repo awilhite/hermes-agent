@@ -1492,6 +1492,7 @@ def create_board_endpoint(payload: CreateBoardBody):
 def rename_board(slug: str, payload: RenameBoardBody):
     """Update display metadata / default workdir / project scope (slug is immutable)."""
     normed = _existing_board_slug(slug)
+    previous_ready_policy = kanban_db.ready_authorization_required(normed)
     # write_board_metadata treats a falsy value as "clear", so pass "" through.
     default_workdir: Optional[str] = None
     if payload.default_workdir is not None:
@@ -1510,6 +1511,14 @@ def rename_board(slug: str, payload: RenameBoardBody):
         normed, default_workdir=default_workdir, project_id=project_id,
         ready_authorization_required=payload.ready_authorization_required,
         **_board_display_kwargs(payload))
+    if (
+        payload.ready_authorization_required is not None
+        and payload.ready_authorization_required != previous_ready_policy
+    ):
+        with closing(_conn(board=normed)) as conn:
+            kanban_db.apply_ready_authorization_policy(
+                conn, enabled=payload.ready_authorization_required,
+            )
     return {"board": _annotate_board_meta(meta)}
 
 
