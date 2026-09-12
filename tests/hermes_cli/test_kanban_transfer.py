@@ -131,6 +131,41 @@ def test_round_trip_preserves_content(kanban_root, tmp_path):
     assert tasks["scratch task"]["assignee"] == "coder"
 
 
+def test_import_preserves_authorization_history_but_requires_fresh_ready(
+    kanban_root, tmp_path,
+):
+    kb.create_board("controlled", ready_authorization_required=True)
+    with kbc.connect_closing(board="controlled") as conn:
+        task_id = kb.create_task(conn, title="Approved before transfer", assignee="worker")
+        with kb.write_txn(conn):
+            kb.authorize_ready_in_txn(
+                conn, task_id, actor="source-owner", source="interactive-session",
+            )
+    archive = kt.export_board("controlled", str(tmp_path / "controlled"))["archive"]
+
+    kanban_root("target-authorization")
+    result = kt.import_board(archive)
+
+    assert kb.read_board_metadata(result["board"])["ready_authorization_required"] is True
+    with kbc.connect_closing(board=result["board"]) as conn:
+        task = conn.execute(
+            "SELECT status, ready_authorization_digest, ready_authorization_needed "
+            "FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()
+        authorized = conn.execute(
+            "SELECT COUNT(*) FROM task_events WHERE task_id = ? "
+            "AND kind = 'ready_authorized'", (task_id,),
+        ).fetchone()[0]
+        revoked = conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? "
+            "AND kind = 'authorization_revoked' ORDER BY id DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+    assert tuple(task) == ("todo", None, 1)
+    assert authorized == 1
+    assert json.loads(revoked["payload"])["reason"] == "import_requires_reauthorization"
+
+
 def test_attachment_blob_travels_and_is_readable(kanban_root, tmp_path):
     _seed_board()
     archive = kt.export_board("alpha", str(tmp_path / "alpha"))["archive"]

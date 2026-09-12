@@ -1293,6 +1293,9 @@ def test_ready_authorization_revokes_on_body_change_and_blocks_claim(client):
     )
     assert changed.status_code == 200, changed.text
     assert changed.json()["task"]["status"] == "todo"
+    assert changed.json()["task"]["authorization_notice"] == (
+        "Needs re-approval: work packet changed"
+    )
 
     with kbc.connect_closing() as conn:
         row = conn.execute(
@@ -1398,6 +1401,17 @@ def test_priority_and_comment_preserve_ready_authorization(client):
             "FROM tasks WHERE id = ?", (task_id,),
         ).fetchone()
     assert tuple(row) == ("ready", digest, 0)
+
+
+def test_dashboard_bundle_exposes_policy_and_reapproval_notice():
+    bundle = (
+        Path(__file__).resolve().parents[2]
+        / "plugins" / "kanban" / "dashboard" / "dist" / "index.js"
+    ).read_text(encoding="utf-8")
+    assert "ready_authorization_required: readyAuthorization" in bundle
+    assert "Require exact-packet approval for Ready" in bundle
+    assert "t.authorization_notice" in bundle
+    assert "hermes-kanban-authorization-notice" in bundle
 
 
 def test_claim_rejects_out_of_band_attachment_change(client, tmp_path):

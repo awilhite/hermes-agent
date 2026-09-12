@@ -277,6 +277,35 @@ def _relocate_imported_rows(conn: sqlite3.Connection, slug: str) -> tuple[dict[s
                 f"worktree on the exporting machine and needs to be pointed somewhere on this one"
             )
 
+        if kb.ready_authorization_required(slug):
+            authorization_rows = conn.execute(
+                "SELECT id, status, ready_authorization_digest, "
+                "ready_authorization_event_id FROM tasks "
+                "WHERE ready_authorization_digest IS NOT NULL OR status = 'ready'"
+            ).fetchall()
+            for row in authorization_rows:
+                conn.execute(
+                    "UPDATE tasks SET status = CASE WHEN status = 'ready' THEN 'todo' ELSE status END, "
+                    "ready_authorization_digest = NULL, ready_authorized_at = NULL, "
+                    "ready_authorized_by = NULL, ready_authorization_source = NULL, "
+                    "ready_authorization_event_id = NULL, ready_authorization_needed = 1 "
+                    "WHERE id = ?",
+                    (row["id"],),
+                )
+                kb._append_event(
+                    conn,
+                    row["id"],
+                    "authorization_revoked",
+                    {
+                        "reason": "import_requires_reauthorization",
+                        "changed_fields": ["import"],
+                        "prior_digest": row["ready_authorization_digest"],
+                        "prior_authorization_event_id": row[
+                            "ready_authorization_event_id"
+                        ],
+                    },
+                )
+
         for row in conn.execute("SELECT id FROM tasks").fetchall():
             conn.execute(
                 "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
@@ -342,6 +371,9 @@ def import_board(
         icon=str(staged_meta.get("icon") or ""),
         color=str(staged_meta.get("color") or ""),
         archived=False,
+        ready_authorization_required=bool(
+            staged_meta.get("ready_authorization_required", False)
+        ),
     )
     # Bring the imported schema up to this install's version before the
     # relocation pass writes to it.

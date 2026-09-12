@@ -210,6 +210,10 @@ def _task_dict(task: kanban_db.Task, *, latest_summary: Optional[str] = None) ->
         d["age"] = {"created_age_seconds": None, "started_age_seconds": None, "time_to_complete_seconds": None}
     # Latest non-null run summary (workers hand off via ``task_runs.summary``, not ``tasks.result``).
     d["latest_summary"] = latest_summary
+    d["authorization_notice"] = (
+        "Needs re-approval: work packet changed"
+        if task.ready_authorization_needed else None
+    )
     return d
 
 

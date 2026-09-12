@@ -2176,6 +2176,7 @@
     const [description, setDescription] = useState("");
     const [icon, setIcon] = useState("");
     const [projectDirectory, setProjectDirectory] = useState("");
+    const [readyAuthorization, setReadyAuthorization] = useState(false);
     const [switchTo, setSwitchTo] = useState(true);
     const [submitting, setSubmitting] = useState(false);
     const [err, setErr] = useState(null);
@@ -2201,6 +2202,7 @@
         description: description.trim() || undefined,
         icon: icon.trim() || undefined,
         default_workdir: projectDirectory.trim() || undefined,
+        ready_authorization_required: readyAuthorization,
         switch: switchTo,
       }).catch(function (e) {
         setErr(String(e && e.message ? e.message : e));
@@ -2290,6 +2292,16 @@
           ),
           h("label", { className: "flex items-center gap-2 text-xs" },
             h(Checkbox, {
+              checked: readyAuthorization,
+              onCheckedChange: function (checked) { setReadyAuthorization(checked === true); },
+            }),
+            tx(t, "readyAuthorizationRequired", "Require exact-packet approval for Ready"),
+          ),
+          h("div", { className: "text-xs text-muted-foreground" },
+            tx(t, "readyAuthorizationHelp",
+              "Moving a card to Ready authorizes its current instructions, attachments, worker, dependencies, and execution controls.")),
+          h("label", { className: "flex items-center gap-2 text-xs" },
+            h(Checkbox, {
               checked: switchTo,
               onCheckedChange: function (checked) { setSwitchTo(checked === true); },
             }),
@@ -2324,6 +2336,9 @@
     const [name, setName] = useState(b.name || "");
     const [description, setDescription] = useState(b.description || "");
     const [projectDirectory, setProjectDirectory] = useState(b.default_workdir || "");
+    const [readyAuthorization, setReadyAuthorization] = useState(
+      b.ready_authorization_required === true,
+    );
     const [submitting, setSubmitting] = useState(false);
     const [err, setErr] = useState(null);
 
@@ -2337,6 +2352,7 @@
         name: name.trim() || undefined,
         description: description.trim() || undefined,
         default_workdir: projectDirectory.trim(),
+        ready_authorization_required: readyAuthorization,
       }).catch(function (e) {
         setErr(parseApiErrorMessage(e));
         setSubmitting(false);
@@ -2391,6 +2407,16 @@
               tx(t, "projectDirectoryOverrideHint",
                 "New tasks inherit this as their workspace default; each task can still override it in the create dialog.")),
           ),
+          h("label", { className: "flex items-center gap-2 text-xs" },
+            h(Checkbox, {
+              checked: readyAuthorization,
+              onCheckedChange: function (checked) { setReadyAuthorization(checked === true); },
+            }),
+            tx(t, "readyAuthorizationRequired", "Require exact-packet approval for Ready"),
+          ),
+          h("div", { className: "text-xs text-muted-foreground" },
+            tx(t, "readyAuthorizationHelp",
+              "Moving a card to Ready authorizes its current instructions, attachments, worker, dependencies, and execution controls.")),
         ),
         err ? h("div", { className: "text-xs text-destructive mt-2" }, err) : null,
         h("div", { className: "hermes-kanban-dialog-actions" },
@@ -3125,6 +3151,10 @@
           ),
           h("div", { className: "hermes-kanban-card-title" },
             t.title || tx(i18n, "untitled", "(untitled)")),
+          t.authorization_notice
+            ? h("div", { className: "hermes-kanban-authorization-notice" },
+                t.authorization_notice)
+            : null,
           h("div", { className: "hermes-kanban-card-row hermes-kanban-card-meta" },
             t.assignee
               ? h("span", { className: "hermes-kanban-assignee",
@@ -3914,6 +3944,10 @@
         }) : null,
         t.created_by ? h(MetaRow, { label: tx(i18n, "createdBy", "Created by"), value: t.created_by }) : null,
       ),
+      t.authorization_notice
+        ? h("div", { className: "hermes-kanban-authorization-notice hermes-kanban-authorization-notice--detail" },
+            t.authorization_notice)
+        : null,
       h(StatusActions, {
         task: t,
         onPatch: props.onPatch,

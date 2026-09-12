@@ -1591,3 +1591,19 @@
 .hermes-kanban-trash-label {
   font-weight: 500;
 }
+
+.hermes-kanban-authorization-notice {
+  margin-top: 0.35rem;
+  padding: 0.3rem 0.45rem;
+  border-left: 3px solid var(--color-warning, #d4b348);
+  border-radius: 0.2rem;
+  background: color-mix(in srgb, var(--color-warning, #d4b348) 12%, transparent);
+  color: var(--color-warning, #d4b348);
+  font-size: 0.7rem;
+  font-weight: 600;
+}
+
+.hermes-kanban-authorization-notice--detail {
+  margin: 0 0 0.75rem;
+  font-size: 0.78rem;
+}
