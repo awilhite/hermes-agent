@@ -45,3 +45,51 @@ clears live authority and requires a fresh Ready action. Disabling the board
 policy clears authorization holds and resumes legacy readiness behavior while
 retaining events. Enabling or re-enabling it moves existing Ready cards to Todo;
 old receipts never become current authority again.
+
+## External owner authority
+
+Boards whose release decision belongs to another authoritative system can also
+set `owner_authorization_required` through the supported board create or update
+API. This is an additional opt-in policy; existing boards remain unchanged.
+Hermes does not read or interpret the external system. A controller must verify
+that source and present a short-lived JSON receipt bound to the exact Hermes
+work packet:
+
+```json
+{
+  "owner_ref": "Projects/Synthetic.md",
+  "owner_type": "project",
+  "authorization_event": "vault-project:<digest>",
+  "decision": "active",
+  "authorized_at": 1700000000,
+  "expires_at": 1700000300,
+  "revoked_at": null
+}
+```
+
+The controller releases the held task with:
+
+```text
+hermes kanban --board <board> authorize-ready <task> \
+  --receipt <receipt.json> --actor <controller> --json
+```
+
+The receipt is validated and bound in the same transaction that moves the card
+to Ready. Claim fails closed—with no run or worker process—when the receipt is
+missing, expired, revoked, inactive, or stale relative to the current packet.
+Normal dashboard movement to Ready cannot mint external owner authority and
+returns `owner_authorization_required` so the operator knows to use the owner
+controller.
+
+When the owner source withdraws authority, the controller uses the idempotent
+supported revocation command:
+
+```text
+hermes kanban --board <board> revoke-authorization <task> \
+  --reason owner_not_active --actor <controller> --json
+```
+
+Revocation clears both receipts, returns a Ready card to Todo, and records the
+reason and actor. Controllers should reconcile promptly after owner-state
+changes. Receipt expiry is the fail-closed bound if reconciliation is delayed;
+Hermes intentionally does not gain direct access to the owner system.
