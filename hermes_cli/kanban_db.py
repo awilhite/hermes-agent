@@ -546,9 +546,6 @@ def read_board_metadata(board: Optional[str] = None) -> dict:
         "archived": False,
         # Opt-in compatibility boundary for exact-packet Ready authorization.
         "ready_authorization_required": False,
-        # Experimental extension: require task-specific owner provenance in
-        # the exact-packet receipt. Disabled everywhere unless explicitly set.
-        "owner_authorization_required": False,
     }
     try:
         p = board_metadata_path(slug)
@@ -570,7 +567,6 @@ def write_board_metadata(
     icon: Optional[str] = None, color: Optional[str] = None, archived: Optional[bool] = None,
     default_workdir: Optional[str] = None, project_id: Optional[str] = None,
     ready_authorization_required: Optional[bool] = None,
-    owner_authorization_required: Optional[bool] = None,
 ) -> dict:
     """Create/update ``board.json``; unmentioned fields are preserved, ``created_at``
     set on first write. ``project_id``/``default_workdir``: ``None`` = unchanged,
@@ -589,8 +585,6 @@ def write_board_metadata(
         meta["archived"] = bool(archived)
     if ready_authorization_required is not None:
         meta["ready_authorization_required"] = bool(ready_authorization_required)
-    if owner_authorization_required is not None:
-        meta["owner_authorization_required"] = bool(owner_authorization_required)
     for key, value in (("default_workdir", default_workdir), ("project_id", project_id)):
         if value is not None:
             meta[key] = str(value) if value else None
@@ -609,7 +603,6 @@ def create_board(
     slug: str, *, name: Optional[str] = None, description: Optional[str] = None,
     icon: Optional[str] = None, color: Optional[str] = None, default_workdir: Optional[str] = None,
     project_id: Optional[str] = None, ready_authorization_required: bool = False,
-    owner_authorization_required: bool = False,
 ) -> dict:
     """Create board dir + DB + metadata (``mkdir -p`` semantics: existing board returns its metadata)."""
     normed = _require_slug(slug)
@@ -617,7 +610,6 @@ def create_board(
         normed, name=name, description=description, icon=icon, color=color,
         default_workdir=default_workdir, project_id=project_id,
         ready_authorization_required=ready_authorization_required,
-        owner_authorization_required=owner_authorization_required,
     )
     # Touch the DB so list_boards() sees it immediately.
     init_db(board=normed)
@@ -967,7 +959,6 @@ CREATE TABLE IF NOT EXISTS tasks (
     ,ready_authorization_source TEXT
     ,ready_authorization_event_id INTEGER
     ,ready_authorization_needed INTEGER NOT NULL DEFAULT 0
-    ,owner_authorization_receipt TEXT
 );
 
 CREATE TABLE IF NOT EXISTS task_links (
@@ -2142,11 +2133,7 @@ def _parents_satisfied(conn: sqlite3.Connection, task_id: str) -> bool:
 
 def ready_authorization_required(board: Optional[str] = None) -> bool:
     """Whether this board requires an exact-packet receipt before claim."""
-    metadata = read_board_metadata(board)
-    return bool(
-        metadata.get("ready_authorization_required", False)
-        or metadata.get("owner_authorization_required", False)
-    )
+    return bool(read_board_metadata(board).get("ready_authorization_required", False))
 
 
 def apply_ready_authorization_policy(
@@ -2221,38 +2208,31 @@ def ready_authorization_digest(conn: sqlite3.Connection, task_id: str) -> str:
 
 def authorize_ready_in_txn(
     conn: sqlite3.Connection, task_id: str, *, actor: str, source: str,
-    owner_receipt: Optional[dict] = None,
 ) -> str:
     """Write the current receipt and append-only evidence inside the caller's txn."""
     digest = ready_authorization_digest(conn, task_id)
     now = int(time.time())
-    normalized_owner = dict(owner_receipt or {})
-    if normalized_owner:
-        normalized_owner["packet_digest"] = digest
-    event_payload = {
-        "digest": digest,
-        "actor": actor,
-        "source": source,
-        "authorized_at": now,
-    }
-    if normalized_owner:
-        event_payload["owner_authorization"] = normalized_owner
     cur = conn.execute(
         "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
         "VALUES (?, NULL, 'ready_authorized', ?, ?)",
         (
             task_id,
-            _json_or_null(event_payload),
+            _json_or_null(
+                {
+                    "digest": digest,
+                    "actor": actor,
+                    "source": source,
+                    "authorized_at": now,
+                }
+            ),
             now,
         ),
     )
     conn.execute(
         "UPDATE tasks SET ready_authorization_digest = ?, ready_authorized_at = ?, "
         "ready_authorized_by = ?, ready_authorization_source = ?, "
-        "ready_authorization_event_id = ?, ready_authorization_needed = 0, "
-        "owner_authorization_receipt = ? WHERE id = ?",
-        (digest, now, actor, source, int(cur.lastrowid),
-         _json_or_null(normalized_owner) if normalized_owner else None, task_id),
+        "ready_authorization_event_id = ?, ready_authorization_needed = 0 WHERE id = ?",
+        (digest, now, actor, source, int(cur.lastrowid), task_id),
     )
     return digest
 
@@ -2272,8 +2252,7 @@ def revoke_ready_authorization_in_txn(
         "UPDATE tasks SET status = CASE WHEN status = 'ready' THEN 'todo' ELSE status END, "
         "ready_authorization_digest = NULL, ready_authorized_at = NULL, "
         "ready_authorized_by = NULL, ready_authorization_source = NULL, "
-        "ready_authorization_event_id = NULL, ready_authorization_needed = 1, "
-        "owner_authorization_receipt = NULL WHERE id = ?",
+        "ready_authorization_event_id = NULL, ready_authorization_needed = 1 WHERE id = ?",
         (task_id,),
     )
     _append_event(
@@ -2288,27 +2267,6 @@ def revoke_ready_authorization_in_txn(
         },
     )
     return True
-
-
-def _owner_authorization_rejection(
-    receipt_json: Optional[str], *, now: int, expected_digest: str,
-) -> Optional[str]:
-    """Return a stable rejection reason, or ``None`` for a currently valid owner receipt."""
-    receipt = _json_dict(receipt_json)
-    required = ("owner_ref", "owner_type", "authorization_event", "decision", "authorized_at")
-    if any(receipt.get(key) in (None, "") for key in required):
-        return "owner_authorization_required"
-    if receipt.get("packet_digest") != expected_digest:
-        return "owner_authorization_stale"
-    if receipt.get("revoked_at") is not None:
-        return "owner_authorization_revoked"
-    expires_at = receipt.get("expires_at")
-    if expires_at is not None and (not isinstance(expires_at, int) or expires_at <= now):
-        return "owner_authorization_expired"
-    valid_decisions = {"project": "active", "standing_system": "actionable"}
-    if valid_decisions.get(receipt.get("owner_type")) != receipt.get("decision"):
-        return "owner_authorization_inactive"
-    return None
 
 
 def _claim_and_open_run(
@@ -2373,8 +2331,7 @@ def claim_task(
     with write_txn(conn):
         if ready_authorization_required(board):
             receipt = conn.execute(
-                "SELECT status, ready_authorization_digest, ready_authorization_event_id, "
-                "owner_authorization_receipt "
+                "SELECT status, ready_authorization_digest, ready_authorization_event_id "
                 "FROM tasks WHERE id = ?", (task_id,),
             ).fetchone()
             if receipt is None or receipt["status"] != "ready":
@@ -2393,21 +2350,12 @@ def claim_task(
             else:
                 reason = None
                 detail = None
-            if reason is None and bool(
-                read_board_metadata(board).get("owner_authorization_required", False)
-            ):
-                reason = _owner_authorization_rejection(
-                    receipt["owner_authorization_receipt"],
-                    now=now,
-                    expected_digest=stored_digest,
-                )
             if reason is not None:
                 conn.execute(
                     "UPDATE tasks SET status = 'todo', ready_authorization_digest = NULL, "
                     "ready_authorized_at = NULL, ready_authorized_by = NULL, "
                     "ready_authorization_source = NULL, ready_authorization_event_id = NULL, "
-                    "ready_authorization_needed = 1, owner_authorization_receipt = NULL "
-                    "WHERE id = ? AND status = 'ready'", (task_id,),
+                    "ready_authorization_needed = 1 WHERE id = ? AND status = 'ready'", (task_id,),
                 )
                 _append_event(
                     conn,
@@ -2427,7 +2375,6 @@ def claim_task(
             authorization_evidence = {
                 "ready_authorization_digest": stored_digest,
                 "ready_authorization_event_id": receipt["ready_authorization_event_id"],
-                "owner_authorization": _json_dict(receipt["owner_authorization_receipt"]),
             }
         else:
             authorization_evidence = None
