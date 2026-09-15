@@ -819,6 +819,7 @@ _LATER_TASK_COLUMNS = (
     ("ready_authorization_source", "ready_authorization_source TEXT"),
     ("ready_authorization_event_id", "ready_authorization_event_id INTEGER"),
     ("ready_authorization_needed", "ready_authorization_needed INTEGER NOT NULL DEFAULT 0"),
+    ("owner_authorization_receipt", "owner_authorization_receipt TEXT"),
 )
 
 _NOTIFY_SUB_COLUMNS = (

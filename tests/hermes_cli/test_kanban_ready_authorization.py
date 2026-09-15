@@ -34,7 +34,22 @@ def test_ready_authorization_columns_are_additive(kanban_home):
         "ready_authorized_by",
         "ready_authorization_source",
         "ready_authorization_event_id",
+        "owner_authorization_receipt",
     } <= columns
+
+
+def test_owner_authorization_column_migrates_legacy_board(kanban_home):
+    with kbc.connect_closing() as conn:
+        conn.execute("ALTER TABLE tasks DROP COLUMN owner_authorization_receipt")
+        conn.commit()
+        assert "owner_authorization_receipt" not in {
+            row["name"] for row in conn.execute("PRAGMA table_info(tasks)")
+        }
+    kb.init_db()
+    with kbc.connect_closing() as conn:
+        assert "owner_authorization_receipt" in {
+            row["name"] for row in conn.execute("PRAGMA table_info(tasks)")
+        }
 
 
 def _packet_connection(tmp_path: Path, *, reverse: bool) -> sqlite3.Connection:

@@ -959,6 +959,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     ,ready_authorization_source TEXT
     ,ready_authorization_event_id INTEGER
     ,ready_authorization_needed INTEGER NOT NULL DEFAULT 0
+    ,owner_authorization_receipt TEXT
 );
 
 CREATE TABLE IF NOT EXISTS task_links (
