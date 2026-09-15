@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict, dataclass
-from typing import Optional
+from typing import Any, Mapping, Optional
 
 
 @dataclass(frozen=True)
@@ -49,6 +49,18 @@ def decode_owner_receipt(value: Optional[str]) -> Optional[OwnerAuthorizationRec
         )
     except (TypeError, ValueError, json.JSONDecodeError):
         return None
+
+
+def bind_owner_receipt(
+    value: Mapping[str, Any], *, packet_digest: str,
+) -> OwnerAuthorizationReceipt:
+    """Validate controller provenance and bind it to Hermes's packet digest."""
+    raw = dict(value)
+    raw["packet_digest"] = packet_digest
+    receipt = decode_owner_receipt(json.dumps(raw))
+    if receipt is None:
+        raise ValueError("owner_authorization_invalid")
+    return receipt
 
 
 def validate_owner_receipt(

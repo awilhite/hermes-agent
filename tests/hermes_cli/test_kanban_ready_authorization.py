@@ -257,6 +257,20 @@ def _enable_ready_authorization(board="default"):
     kb.write_board_metadata(board, ready_authorization_required=True)
 
 
+def _owner_grant(owner_type="project", decision="active", **overrides):
+    grant = {
+        "owner_ref": "Projects/Synthetic.md",
+        "owner_type": owner_type,
+        "authorization_event": "release-1",
+        "decision": decision,
+        "authorized_at": 1_700_000_000,
+        "expires_at": 4_000_000_000,
+        "revoked_at": None,
+    }
+    grant.update(overrides)
+    return grant
+
+
 def test_missing_authorization_rejects_before_run(kanban_home):
     _enable_ready_authorization()
     with kbc.connect_closing() as conn:
@@ -344,3 +358,102 @@ def test_stale_packet_never_invokes_worker_launcher(kanban_home, monkeypatch):
     assert spawned == []
     assert result.spawned == []
     assert runs == 0
+
+
+def test_owner_policy_defaults_off_and_implies_exact_packet_gate(kanban_home):
+    assert kb.read_board_metadata("default")["owner_authorization_required"] is False
+    kb.write_board_metadata("default", owner_authorization_required=True)
+    assert kb.ready_authorization_required("default") is True
+
+
+@pytest.mark.parametrize(
+    ("owner_type", "decision"),
+    [("project", "active"), ("standing_system", "actionable")],
+)
+def test_valid_owner_receipt_permits_claim(kanban_home, owner_type, decision):
+    kb.write_board_metadata("default", owner_authorization_required=True)
+    with kbc.connect_closing() as conn:
+        task_id = kb.create_task(conn, title="Authorized owner", assignee="worker")
+        with kb.write_txn(conn):
+            kb.authorize_ready_in_txn(
+                conn,
+                task_id,
+                actor="release-controller",
+                source="owner-authority",
+                owner_authorization=_owner_grant(owner_type, decision),
+            )
+        assert kb.claim_task(conn, task_id, board="default") is not None
+        event = conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'claimed'",
+            (task_id,),
+        ).fetchone()
+    owner = json.loads(event["payload"])["owner_authorization"]
+    assert owner["owner_type"] == owner_type
+    assert owner["decision"] == decision
+    assert len(owner["packet_digest"]) == 64
+
+
+@pytest.mark.parametrize(
+    ("grant", "reason"),
+    [
+        (_owner_grant(decision="ready"), "owner_authorization_inactive"),
+        (
+            _owner_grant(revoked_at=1_700_000_001),
+            "owner_authorization_revoked",
+        ),
+    ],
+)
+def test_invalid_owner_receipt_creates_no_run_or_worker(
+    kanban_home, monkeypatch, grant, reason,
+):
+    kb.write_board_metadata("default", owner_authorization_required=True)
+    with kbc.connect_closing() as conn:
+        task_id = kb.create_task(conn, title="Rejected owner", assignee="worker")
+        with kb.write_txn(conn):
+            kb.authorize_ready_in_txn(
+                conn,
+                task_id,
+                actor="release-controller",
+                source="owner-authority",
+                owner_authorization=grant,
+            )
+        spawned = []
+        monkeypatch.setattr(kbd, "_profile_exists_fn", lambda: None)
+        monkeypatch.setattr(kbd, "_system_memory_sample", lambda: {})
+        result = kbd.dispatch_once(
+            conn,
+            board="default",
+            spawn_fn=lambda task, workspace: spawned.append(task.id),
+            reconcile_orphans=False,
+        )
+        runs = conn.execute(
+            "SELECT COUNT(*) FROM task_runs WHERE task_id = ?", (task_id,),
+        ).fetchone()[0]
+        rejected = conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? "
+            "AND kind = 'claim_rejected' ORDER BY id DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+    assert spawned == []
+    assert result.spawned == []
+    assert runs == 0
+    assert json.loads(rejected["payload"])["reason"] == reason
+
+
+def test_packet_revocation_clears_owner_receipt(kanban_home):
+    with kbc.connect_closing() as conn:
+        task_id = kb.create_task(conn, title="Mutable", assignee="worker")
+        with kb.write_txn(conn):
+            kb.authorize_ready_in_txn(
+                conn,
+                task_id,
+                actor="release-controller",
+                source="owner-authority",
+                owner_authorization=_owner_grant(),
+            )
+        kb.assign_task(conn, task_id, "reviewer")
+        row = conn.execute(
+            "SELECT ready_authorization_digest, owner_authorization_receipt "
+            "FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()
+    assert tuple(row) == (None, None)
