@@ -2310,6 +2310,7 @@ def authorize_owner_ready(
 def revoke_ready_authorization_in_txn(
     conn: sqlite3.Connection, task_id: str, *,
     changed_fields: Collection[str] = (), reason: str = "work_packet_changed",
+    actor: Optional[str] = None,
 ) -> bool:
     """Clear a current receipt and hold a Ready card for deliberate re-approval."""
     row = conn.execute(
@@ -2332,12 +2333,35 @@ def revoke_ready_authorization_in_txn(
         "authorization_revoked",
         {
             "reason": reason,
+            **({"actor": actor} if actor is not None else {}),
             "changed_fields": sorted(set(changed_fields)),
             "prior_digest": row["ready_authorization_digest"],
             "prior_authorization_event_id": row["ready_authorization_event_id"],
         },
     )
     return True
+
+
+def revoke_ready_authorization(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    actor: str,
+    reason: str,
+) -> tuple[bool, Optional[str]]:
+    """Atomically revoke an existing Ready authorization with audit context."""
+    if not reason.strip():
+        return False, "revocation reason is required"
+    with write_txn(conn):
+        row = conn.execute("SELECT id FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if row is None:
+            return False, f"task {task_id} not found"
+        changed = revoke_ready_authorization_in_txn(
+            conn, task_id, reason=reason.strip(), actor=actor,
+        )
+        if not changed:
+            return False, f"task {task_id} has no active Ready authorization"
+    return True, None
 
 
 def _claim_and_open_run(

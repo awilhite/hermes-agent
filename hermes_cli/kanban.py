@@ -214,7 +214,7 @@ def _profile_author() -> str:
 _DELEGATED_CHILD_DENIED_ACTIONS: frozenset[str] = frozenset({
     "init", "create", "swarm", "assign", "reclaim", "reassign", "link", "unlink",
     "claim", "comment", "attach", "attach-rm", "complete", "edit", "block",
-    "authorize-ready",
+    "authorize-ready", "revoke-authorization",
     "schedule", "unblock", "promote", "archive", "dispatch", "daemon", "repair",
     "heartbeat", "notify-subscribe", "notify-unsubscribe", "specify", "decompose",
     "request-review", "request-changes", "reopen-review",
@@ -761,6 +761,20 @@ def _cmd_authorize_ready(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_revoke_authorization(args: argparse.Namespace) -> int:
+    with kbc.connect_closing() as conn:
+        ok, reason = kb.revoke_ready_authorization(
+            conn, args.task_id, actor=args.actor, reason=args.reason,
+        )
+    if not ok:
+        return _err(f"kanban: {reason}", 1)
+    if args.json:
+        _print_json({"ok": True, "task_id": args.task_id, "status": "todo"})
+    else:
+        print(f"Revoked Ready authorization for {args.task_id}")
+    return 0
+
+
 def _cmd_comment(args: argparse.Namespace) -> int:
     body = " ".join(args.text).strip()
     if args.max_len is not None:
@@ -1273,6 +1287,7 @@ _HANDLERS = {
     "diagnostics": _cmd_diagnostics, "diag": _cmd_diagnostics,
     "link": _cmd_link, "unlink": _cmd_unlink, "claim": _cmd_claim,
     "authorize-ready": _cmd_authorize_ready,
+    "revoke-authorization": _cmd_revoke_authorization,
     "comment": _cmd_comment, "attach": _cmd_attach,
     "attachments": _cmd_attachments, "attach-rm": _cmd_attach_rm,
     "complete": _cmd_complete, "edit": _cmd_edit, "block": _cmd_block,

@@ -267,6 +267,12 @@ _SPECS = [
         _arg("--actor", default="release-controller", help="Audit actor recorded on the release"),
         _json_flag(help="Emit JSON output"),
     ], help="Release a held task using a validated owner-authority receipt"),
+    _cmd("revoke-authorization", [
+        _TASK_ID,
+        _arg("--reason", required=True, help="Machine-readable reason for revocation"),
+        _arg("--actor", default="release-controller", help="Audit actor recording the revocation"),
+        _json_flag(help="Emit JSON output"),
+    ], help="Revoke a task's Ready authorization and return it to hold"),
     _cmd("comment", [
         _TASK_ID,
         _arg("text", nargs="+", help="Comment body"),

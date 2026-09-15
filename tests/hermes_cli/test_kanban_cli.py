@@ -118,6 +118,49 @@ def test_authorize_ready_command_fails_closed_on_invalid_receipt(kanban_home, tm
         assert kb.get_task(conn, task_id).status == "todo"
 
 
+def test_revoke_authorization_command_holds_ready_task(kanban_home):
+    kb.write_board_metadata("default", owner_authorization_required=True)
+    with kbc.connect_closing() as conn:
+        task_id = kb.create_task(conn, title="Owner deactivated", assignee="worker")
+        conn.execute("UPDATE tasks SET status = 'todo' WHERE id = ?", (task_id,))
+        ok, reason = kb.authorize_owner_ready(
+            conn, task_id, actor="controller", source="owner-authority-controller",
+            owner_authorization={
+                "owner_ref": "Projects/Synthetic.md",
+                "owner_type": "project",
+                "authorization_event": "release-1",
+                "decision": "active",
+                "authorized_at": 1_700_000_000,
+                "expires_at": 4_000_000_000,
+                "revoked_at": None,
+            },
+        )
+        assert ok, reason
+        conn.commit()
+
+    output = kc.run_slash(
+        f"revoke-authorization {task_id} --reason owner_not_active "
+        "--actor vault-project-controller --json"
+    )
+
+    assert json.loads(output) == {"ok": True, "task_id": task_id, "status": "todo"}
+    with kbc.connect_closing() as conn:
+        row = conn.execute(
+            "SELECT status, ready_authorization_digest, owner_authorization_receipt "
+            "FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()
+        event = conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? AND kind = "
+            "'authorization_revoked' ORDER BY id DESC LIMIT 1", (task_id,),
+        ).fetchone()
+    assert row["status"] == "todo"
+    assert row["ready_authorization_digest"] is None
+    assert row["owner_authorization_receipt"] is None
+    payload = json.loads(event["payload"])
+    assert payload["reason"] == "owner_not_active"
+    assert payload["actor"] == "vault-project-controller"
+
+
 def test_board_override_is_isolated_per_concurrent_call(kanban_home, monkeypatch):
     kb.create_board("alpha")
     kb.create_board("beta")
@@ -226,4 +269,3 @@ def test_run_slash_reclaim_running_task(kanban_home):
 # ---------------------------------------------------------------------------
 # /kanban help / no-args / unknown-action UX (issue #21794)
 # ---------------------------------------------------------------------------
-
