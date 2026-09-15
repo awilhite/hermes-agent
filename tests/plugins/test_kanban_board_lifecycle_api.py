@@ -58,6 +58,7 @@ def test_existing_board_defaults_ready_authorization_off(client):
     assert response.status_code == 200
     default = next(board for board in response.json()["boards"] if board["slug"] == "default")
     assert default["ready_authorization_required"] is False
+    assert default["owner_authorization_required"] is False
 
 
 def test_board_ready_authorization_policy_round_trips(client):
@@ -75,6 +76,61 @@ def test_board_ready_authorization_policy_round_trips(client):
     assert disabled.status_code == 200, disabled.text
     assert disabled.json()["board"]["ready_authorization_required"] is False
     assert kb.read_board_metadata("controlled")["ready_authorization_required"] is False
+
+
+def test_board_owner_authorization_policy_round_trips_and_holds_ready_tasks(client):
+    created = client.post(
+        "/api/plugins/kanban/boards",
+        json={"slug": "owned", "owner_authorization_required": False},
+    )
+    assert created.status_code == 200, created.text
+    task = client.post(
+        "/api/plugins/kanban/tasks?board=owned",
+        json={"title": "Existing ready task", "assignee": "worker"},
+    ).json()["task"]
+
+    enabled = client.patch(
+        "/api/plugins/kanban/boards/owned",
+        json={"owner_authorization_required": True},
+    )
+
+    assert enabled.status_code == 200, enabled.text
+    assert enabled.json()["board"]["owner_authorization_required"] is True
+    with kbc.connect_closing(board="owned") as conn:
+        held = conn.execute(
+            "SELECT status, ready_authorization_needed FROM tasks WHERE id = ?", (task["id"],),
+        ).fetchone()
+    assert tuple(held) == ("todo", 1)
+
+    disabled = client.patch(
+        "/api/plugins/kanban/boards/owned",
+        json={"owner_authorization_required": False},
+    )
+    assert disabled.status_code == 200, disabled.text
+    assert disabled.json()["board"]["owner_authorization_required"] is False
+
+
+def test_dashboard_ready_cannot_bypass_owner_controller(client):
+    client.post(
+        "/api/plugins/kanban/boards",
+        json={"slug": "owned", "owner_authorization_required": True},
+    )
+    task = client.post(
+        "/api/plugins/kanban/tasks?board=owned",
+        json={"title": "Controller only", "assignee": "worker"},
+    ).json()["task"]
+    client.patch(
+        f"/api/plugins/kanban/tasks/{task['id']}?board=owned",
+        json={"status": "todo"},
+    )
+
+    response = client.patch(
+        f"/api/plugins/kanban/tasks/{task['id']}?board=owned",
+        json={"status": "ready"},
+    )
+
+    assert response.status_code == 403
+    assert response.json()["detail"]["code"] == "owner_authorization_required"
 
 
 def test_policy_toggle_never_revives_old_authority_and_releases_disabled_hold(client):

@@ -214,6 +214,7 @@ def _profile_author() -> str:
 _DELEGATED_CHILD_DENIED_ACTIONS: frozenset[str] = frozenset({
     "init", "create", "swarm", "assign", "reclaim", "reassign", "link", "unlink",
     "claim", "comment", "attach", "attach-rm", "complete", "edit", "block",
+    "authorize-ready",
     "schedule", "unblock", "promote", "archive", "dispatch", "daemon", "repair",
     "heartbeat", "notify-subscribe", "notify-unsubscribe", "specify", "decompose",
     "request-review", "request-changes", "reopen-review",
@@ -730,6 +731,36 @@ def _cmd_claim(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_authorize_ready(args: argparse.Namespace) -> int:
+    receipt_path = Path(args.receipt).expanduser()
+    if not receipt_path.is_file():
+        return _err(f"kanban: receipt file not found: {receipt_path}", 2)
+    if receipt_path.stat().st_size > 65_536:
+        return _err("kanban: owner_authorization_invalid: receipt exceeds 64 KiB", 2)
+    try:
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        if not isinstance(receipt, dict):
+            raise ValueError("receipt must be a JSON object")
+        with kbc.connect_closing() as conn:
+            ok, reason = kb.authorize_owner_ready(
+                conn,
+                args.task_id,
+                actor=args.actor,
+                source="owner-authority-controller",
+                owner_authorization=receipt,
+                board=kb.get_current_board(),
+            )
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        return _err(f"kanban: owner_authorization_invalid: {exc}", 2)
+    if not ok:
+        return _err(f"kanban: {reason}", 1)
+    if args.json:
+        _print_json({"ok": True, "task_id": args.task_id, "status": "ready"})
+    else:
+        print(f"Authorized {args.task_id} for Ready from its owner authority")
+    return 0
+
+
 def _cmd_comment(args: argparse.Namespace) -> int:
     body = " ".join(args.text).strip()
     if args.max_len is not None:
@@ -1241,6 +1272,7 @@ _HANDLERS = {
     "reclaim": _cmd_reclaim, "reassign": _cmd_reassign,
     "diagnostics": _cmd_diagnostics, "diag": _cmd_diagnostics,
     "link": _cmd_link, "unlink": _cmd_unlink, "claim": _cmd_claim,
+    "authorize-ready": _cmd_authorize_ready,
     "comment": _cmd_comment, "attach": _cmd_attach,
     "attachments": _cmd_attachments, "attach-rm": _cmd_attach_rm,
     "complete": _cmd_complete, "edit": _cmd_edit, "block": _cmd_block,

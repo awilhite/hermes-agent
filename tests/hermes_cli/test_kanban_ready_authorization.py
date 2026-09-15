@@ -457,3 +457,35 @@ def test_packet_revocation_clears_owner_receipt(kanban_home):
             "FROM tasks WHERE id = ?", (task_id,),
         ).fetchone()
     assert tuple(row) == (None, None)
+
+
+def test_owner_release_atomically_promotes_and_records_receipt(kanban_home):
+    kb.write_board_metadata("default", owner_authorization_required=True)
+    with kbc.connect_closing() as conn:
+        task_id = kb.create_task(conn, title="Held", assignee="worker")
+        conn.execute("UPDATE tasks SET status = 'todo' WHERE id = ?", (task_id,))
+        conn.commit()
+        ok, reason = kb.authorize_owner_ready(
+            conn,
+            task_id,
+            actor="release-controller",
+            source="vault-project",
+            owner_authorization=_owner_grant(),
+            board="default",
+        )
+        row = conn.execute(
+            "SELECT status, ready_authorization_digest, owner_authorization_receipt "
+            "FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()
+        events = conn.execute(
+            "SELECT kind FROM task_events WHERE task_id = ? ORDER BY id", (task_id,),
+        ).fetchall()
+    assert (ok, reason) == (True, None)
+    assert row["status"] == "ready"
+    assert row["ready_authorization_digest"]
+    assert json.loads(row["owner_authorization_receipt"])["packet_digest"] == row[
+        "ready_authorization_digest"
+    ]
+    assert [event["kind"] for event in events][-2:] == [
+        "promoted_owner_authorized", "ready_authorized",
+    ]

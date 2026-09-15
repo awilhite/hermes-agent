@@ -2167,7 +2167,8 @@ def apply_ready_authorization_policy(
                     "UPDATE tasks SET status = CASE WHEN status = 'ready' THEN 'todo' ELSE status END, "
                     "ready_authorization_digest = NULL, ready_authorized_at = NULL, "
                     "ready_authorized_by = NULL, ready_authorization_source = NULL, "
-                    "ready_authorization_event_id = NULL, ready_authorization_needed = 1 "
+                    "ready_authorization_event_id = NULL, ready_authorization_needed = 1, "
+                    "owner_authorization_receipt = NULL "
                     "WHERE id = ?",
                     (row["id"],),
                 )
@@ -2195,7 +2196,7 @@ def apply_ready_authorization_policy(
                     "UPDATE tasks SET ready_authorization_digest = NULL, "
                     "ready_authorized_at = NULL, ready_authorized_by = NULL, "
                     "ready_authorization_source = NULL, ready_authorization_event_id = NULL, "
-                    "ready_authorization_needed = 0 WHERE id = ?",
+                    "ready_authorization_needed = 0, owner_authorization_receipt = NULL WHERE id = ?",
                     (row["id"],),
                 )
                 _append_event(
@@ -2259,6 +2260,51 @@ def authorize_ready_in_txn(
          owner_receipt.to_json() if owner_receipt is not None else None, task_id),
     )
     return digest
+
+
+def authorize_owner_ready(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    actor: str,
+    source: str,
+    owner_authorization: dict,
+    board: Optional[str] = None,
+) -> tuple[bool, Optional[str]]:
+    """Atomically release a held task with task-owner provenance."""
+    if not read_board_metadata(board).get("owner_authorization_required", False):
+        return False, "owner authorization is not enabled for this board"
+    now = int(time.time())
+    with write_txn(conn):
+        row = conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if row is None:
+            return False, f"task {task_id} not found"
+        if row["status"] not in {"todo", "blocked"}:
+            return False, f"task {task_id} is {row['status']!r}; release requires 'todo' or 'blocked'"
+        if not _parents_satisfied(conn, task_id):
+            return False, "unsatisfied parent dependencies"
+        conn.execute("UPDATE tasks SET status = 'ready' WHERE id = ?", (task_id,))
+        _append_event(
+            conn, task_id, "promoted_owner_authorized", {"actor": actor, "source": source},
+        )
+        digest = authorize_ready_in_txn(
+            conn,
+            task_id,
+            actor=actor,
+            source=source,
+            owner_authorization=owner_authorization,
+        )
+        receipt = decode_owner_receipt(conn.execute(
+            "SELECT owner_authorization_receipt FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()[0])
+        rejection = (
+            "owner_authorization_invalid"
+            if receipt is None
+            else validate_owner_receipt(receipt, now=now, expected_digest=digest)
+        )
+        if rejection is not None:
+            raise ValueError(rejection)
+    return True, None
 
 
 def revoke_ready_authorization_in_txn(

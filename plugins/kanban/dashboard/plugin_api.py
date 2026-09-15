@@ -640,6 +640,16 @@ def _patch_status(
     """PATCH status phase: 400 on a rejected verb, 409 when the transition is refused
     (naming the blocking parent(s) for ``ready`` so the UI renders an actionable toast)."""
     s = payload.status
+    if s == "ready" and kanban_db.read_board_metadata(board).get(
+        "owner_authorization_required", False
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "owner_authorization_required",
+                "message": "This board requires release from its owner authority.",
+            },
+        )
     if s == "ready" and kanban_db.ready_authorization_required(board):
         if not can_authorize_ready:
             raise HTTPException(
@@ -1340,6 +1350,7 @@ class CreateBoardBody(BaseModel):
     # Project (id or slug) scoping the board: default_workdir mirrors its primary repo, tasks inherit it.
     project_id: Optional[str] = None
     ready_authorization_required: bool = False
+    owner_authorization_required: bool = False
     switch: bool = False
 
 
@@ -1352,6 +1363,7 @@ class RenameBoardBody(BaseModel):
     default_workdir: Optional[str] = None
     project_id: Optional[str] = None
     ready_authorization_required: Optional[bool] = None
+    owner_authorization_required: Optional[bool] = None
 
 
 # Board transfer exchanges filesystem PATHS, not bytes (same contract as profile export/import):
@@ -1481,6 +1493,7 @@ def create_board_endpoint(payload: CreateBoardBody):
         meta = kanban_db.create_board(
             payload.slug, default_workdir=default_workdir, project_id=project_id,
             ready_authorization_required=payload.ready_authorization_required,
+            owner_authorization_required=payload.owner_authorization_required,
             **_board_display_kwargs(payload))
     if payload.switch:
         with _value_error_400():
@@ -1510,14 +1523,13 @@ def rename_board(slug: str, payload: RenameBoardBody):
     meta = kanban_db.write_board_metadata(
         normed, default_workdir=default_workdir, project_id=project_id,
         ready_authorization_required=payload.ready_authorization_required,
+        owner_authorization_required=payload.owner_authorization_required,
         **_board_display_kwargs(payload))
-    if (
-        payload.ready_authorization_required is not None
-        and payload.ready_authorization_required != previous_ready_policy
-    ):
+    current_ready_policy = kanban_db.ready_authorization_required(normed)
+    if current_ready_policy != previous_ready_policy:
         with closing(_conn(board=normed)) as conn:
             kanban_db.apply_ready_authorization_policy(
-                conn, enabled=payload.ready_authorization_required,
+                conn, enabled=current_ready_policy,
             )
     return {"board": _annotate_board_meta(meta)}
 

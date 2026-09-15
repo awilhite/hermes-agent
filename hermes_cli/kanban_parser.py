@@ -261,6 +261,12 @@ _SPECS = [
         _TASK_ID,
         _arg("--ttl", type=int, default=kb.DEFAULT_CLAIM_TTL_SECONDS, help="Claim TTL in seconds (default: 900)"),
     ], help="Atomically claim a ready task (prints resolved workspace path)"),
+    _cmd("authorize-ready", [
+        _TASK_ID,
+        _arg("--receipt", required=True, help="Path to controller-generated owner receipt JSON"),
+        _arg("--actor", default="release-controller", help="Audit actor recorded on the release"),
+        _json_flag(help="Emit JSON output"),
+    ], help="Release a held task using a validated owner-authority receipt"),
     _cmd("comment", [
         _TASK_ID,
         _arg("text", nargs="+", help="Comment body"),

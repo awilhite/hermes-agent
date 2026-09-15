@@ -134,12 +134,25 @@ def test_round_trip_preserves_content(kanban_root, tmp_path):
 def test_import_preserves_authorization_history_but_requires_fresh_ready(
     kanban_root, tmp_path,
 ):
-    kb.create_board("controlled", ready_authorization_required=True)
+    kb.create_board(
+        "controlled",
+        ready_authorization_required=True,
+        owner_authorization_required=True,
+    )
     with kbc.connect_closing(board="controlled") as conn:
         task_id = kb.create_task(conn, title="Approved before transfer", assignee="worker")
         with kb.write_txn(conn):
             kb.authorize_ready_in_txn(
                 conn, task_id, actor="source-owner", source="interactive-session",
+                owner_authorization={
+                    "owner_ref": "Projects/Synthetic.md",
+                    "owner_type": "project",
+                    "authorization_event": "release-1",
+                    "decision": "active",
+                    "authorized_at": 1_700_000_000,
+                    "expires_at": 4_000_000_000,
+                    "revoked_at": None,
+                },
             )
     archive = kt.export_board("controlled", str(tmp_path / "controlled"))["archive"]
 
@@ -147,9 +160,11 @@ def test_import_preserves_authorization_history_but_requires_fresh_ready(
     result = kt.import_board(archive)
 
     assert kb.read_board_metadata(result["board"])["ready_authorization_required"] is True
+    assert kb.read_board_metadata(result["board"])["owner_authorization_required"] is True
     with kbc.connect_closing(board=result["board"]) as conn:
         task = conn.execute(
-            "SELECT status, ready_authorization_digest, ready_authorization_needed "
+            "SELECT status, ready_authorization_digest, ready_authorization_needed, "
+            "owner_authorization_receipt "
             "FROM tasks WHERE id = ?", (task_id,),
         ).fetchone()
         authorized = conn.execute(
@@ -161,7 +176,7 @@ def test_import_preserves_authorization_history_but_requires_fresh_ready(
             "AND kind = 'authorization_revoked' ORDER BY id DESC LIMIT 1",
             (task_id,),
         ).fetchone()
-    assert tuple(task) == ("todo", None, 1)
+    assert tuple(task) == ("todo", None, 1, None)
     assert authorized == 1
     assert json.loads(revoked["payload"])["reason"] == "import_requires_reauthorization"
 

@@ -72,6 +72,52 @@ def test_kanban_show_text_renders_graph_with_open_connection(kanban_home):
     assert "Cannot operate on a closed database" not in output
 
 
+def test_authorize_ready_command_consumes_owner_receipt_file(kanban_home, tmp_path):
+    kb.write_board_metadata("default", owner_authorization_required=True)
+    with kbc.connect_closing() as conn:
+        task_id = kb.create_task(conn, title="Controller release", assignee="worker")
+        conn.execute("UPDATE tasks SET status = 'todo' WHERE id = ?", (task_id,))
+        conn.commit()
+    receipt = tmp_path / "receipt.json"
+    receipt.write_text(json.dumps({
+        "owner_ref": "Projects/Synthetic.md",
+        "owner_type": "project",
+        "authorization_event": "release-1",
+        "decision": "active",
+        "authorized_at": 1_700_000_000,
+        "expires_at": 4_000_000_000,
+        "revoked_at": None,
+    }))
+
+    output = kc.run_slash(
+        f"authorize-ready {task_id} --receipt {receipt} --actor release-controller --json"
+    )
+
+    assert json.loads(output) == {"ok": True, "task_id": task_id, "status": "ready"}
+    with kbc.connect_closing() as conn:
+        row = conn.execute(
+            "SELECT status, owner_authorization_receipt FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()
+    assert row["status"] == "ready"
+    assert json.loads(row["owner_authorization_receipt"])["owner_ref"] == "Projects/Synthetic.md"
+
+
+def test_authorize_ready_command_fails_closed_on_invalid_receipt(kanban_home, tmp_path):
+    kb.write_board_metadata("default", owner_authorization_required=True)
+    with kbc.connect_closing() as conn:
+        task_id = kb.create_task(conn, title="Invalid release", assignee="worker")
+        conn.execute("UPDATE tasks SET status = 'todo' WHERE id = ?", (task_id,))
+        conn.commit()
+    receipt = tmp_path / "receipt.json"
+    receipt.write_text('{"owner_type":"project"}')
+
+    output = kc.run_slash(f"authorize-ready {task_id} --receipt {receipt}")
+
+    assert "owner_authorization_invalid" in output
+    with kbc.connect_closing() as conn:
+        assert kb.get_task(conn, task_id).status == "todo"
+
+
 def test_board_override_is_isolated_per_concurrent_call(kanban_home, monkeypatch):
     kb.create_board("alpha")
     kb.create_board("beta")
@@ -180,5 +226,4 @@ def test_run_slash_reclaim_running_task(kanban_home):
 # ---------------------------------------------------------------------------
 # /kanban help / no-args / unknown-action UX (issue #21794)
 # ---------------------------------------------------------------------------
-
 

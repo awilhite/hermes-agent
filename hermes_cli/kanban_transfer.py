@@ -288,7 +288,8 @@ def _relocate_imported_rows(conn: sqlite3.Connection, slug: str) -> tuple[dict[s
                     "UPDATE tasks SET status = CASE WHEN status = 'ready' THEN 'todo' ELSE status END, "
                     "ready_authorization_digest = NULL, ready_authorized_at = NULL, "
                     "ready_authorized_by = NULL, ready_authorization_source = NULL, "
-                    "ready_authorization_event_id = NULL, ready_authorization_needed = 1 "
+                    "ready_authorization_event_id = NULL, ready_authorization_needed = 1, "
+                    "owner_authorization_receipt = NULL "
                     "WHERE id = ?",
                     (row["id"],),
                 )
@@ -373,6 +374,9 @@ def import_board(
         archived=False,
         ready_authorization_required=bool(
             staged_meta.get("ready_authorization_required", False)
+        ),
+        owner_authorization_required=bool(
+            staged_meta.get("owner_authorization_required", False)
         ),
     )
     # Bring the imported schema up to this install's version before the
