@@ -766,10 +766,11 @@ def _cmd_revoke_authorization(args: argparse.Namespace) -> int:
         ok, reason = kb.revoke_ready_authorization(
             conn, args.task_id, actor=args.actor, reason=args.reason,
         )
+        task = kb.get_task(conn, args.task_id) if ok else None
     if not ok:
         return _err(f"kanban: {reason}", 1)
     if args.json:
-        _print_json({"ok": True, "task_id": args.task_id, "status": "todo"})
+        _print_json({"ok": True, "task_id": args.task_id, "status": task.status})
     else:
         print(f"Revoked Ready authorization for {args.task_id}")
     return 0

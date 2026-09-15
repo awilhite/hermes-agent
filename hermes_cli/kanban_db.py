@@ -2353,9 +2353,24 @@ def revoke_ready_authorization(
     if not reason.strip():
         return False, "revocation reason is required"
     with write_txn(conn):
-        row = conn.execute("SELECT id FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        row = conn.execute(
+            "SELECT id, status, ready_authorization_digest FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
         if row is None:
             return False, f"task {task_id} not found"
+        if not row["ready_authorization_digest"]:
+            if row["status"] == "ready":
+                conn.execute(
+                    "UPDATE tasks SET status = 'todo', ready_authorization_needed = 1, "
+                    "owner_authorization_receipt = NULL WHERE id = ?", (task_id,),
+                )
+                _append_event(
+                    conn, task_id, "authorization_revoked",
+                    {"reason": reason.strip(), "actor": actor, "changed_fields": [],
+                     "prior_digest": None, "prior_authorization_event_id": None},
+                )
+            return True, None
         changed = revoke_ready_authorization_in_txn(
             conn, task_id, reason=reason.strip(), actor=actor,
         )

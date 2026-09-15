@@ -142,8 +142,13 @@ def test_revoke_authorization_command_holds_ready_task(kanban_home):
         f"revoke-authorization {task_id} --reason owner_not_active "
         "--actor vault-project-controller --json"
     )
+    repeated = kc.run_slash(
+        f"revoke-authorization {task_id} --reason owner_not_active "
+        "--actor vault-project-controller --json"
+    )
 
     assert json.loads(output) == {"ok": True, "task_id": task_id, "status": "todo"}
+    assert json.loads(repeated) == {"ok": True, "task_id": task_id, "status": "todo"}
     with kbc.connect_closing() as conn:
         row = conn.execute(
             "SELECT status, ready_authorization_digest, owner_authorization_receipt "
