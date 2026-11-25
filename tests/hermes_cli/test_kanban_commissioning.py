@@ -142,3 +142,15 @@ def test_ordinary_create_keeps_current_semantics(board):
     result = json.loads(kt._handle_create(dict(title="ordinary", assignee="project")))
     assert result["ok"]
     assert kb.get_task_admission(conn, result["task_id"]) is None
+
+
+def test_commission_without_max_retries_uses_the_prepared_limit(board):
+    """A commission takes retry_limit from the prepared record, not the caller."""
+    from tools import kanban_tools as kt
+    conn, kb, _kc, _creator = board
+    args = _args()
+    del args["max_retries"]
+    result = json.loads(kt._handle_create(args))
+    assert result["ok"], result
+    assert kb.get_task(conn, result["task_id"]).max_retries == 1
+    assert kb.get_task_admission(conn, result["task_id"])["retry_limit"] == 1

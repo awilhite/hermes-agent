@@ -1130,6 +1130,11 @@ def _handle_create(args: dict, **kw) -> str:
     model_override, provider_override = args.get("model"), args.get("provider")
     _check(model_override or not provider_override, "'provider' requires 'model' to be set as well")
     parents = _coerce_str_list(args.get("parents") or [], "parents", "task ids")
+    # Same contract as the CLI (hermes_cli/kanban.py:360): the tool route may
+    # omit the limit, but it may not store a non-positive one. No ceiling here —
+    # that is a policy number, not this guard.
+    max_retries = _opt_int(args.get("max_retries"))
+    _check(max_retries is None or max_retries >= 1, "'max_retries' must be >= 1 or omitted")
     with _board(args.get("board")) as (kb, conn):
         from gateway.session_context import get_session_env
         from tools.async_delegation import _current_origin_session_id
@@ -1160,7 +1165,7 @@ def _handle_create(args: dict, **kw) -> str:
             creator_task_id=self_tid,
             idempotency_key=args.get("idempotency_key"),
             max_runtime_seconds=_opt_int(args.get("max_runtime_seconds")),
-            max_retries=_opt_int(args.get("max_retries")), skills=skills,
+            max_retries=max_retries, skills=skills,
             model_override=model_override, provider_override=provider_override,
             goal_mode=goal_mode, goal_max_turns=_opt_int(args.get("goal_max_turns")),
             completion_contract=args.get("completion_contract"),
