@@ -521,6 +521,33 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "the profile's provider and will fail if it belongs "
                 "to a different one. Requires 'model'."
         )),
+        "commissioning": {
+            "type": "object",
+            "description": (
+                "Optional verified Move commission. Only a dispatcher-owned "
+                "commissioner may set it. Native create runs the real Move "
+                "wrapper's checked preparation; the prepared brief, acceptance "
+                "standard, evidence requirement and one-attempt limit are frozen "
+                "on the created event, not taken from the editable body. A claim "
+                "that fails wrapper validation is refused before any row exists."
+            ),
+            "properties": {
+                "child": _prop("string", "Move child-project name."),
+                "title": _prop("string", "Card title; the wrapper adds its prefix."),
+                "why": _prop("string", "Why this card exists and what to read first."),
+                "accept": _prop("string", "The acceptance standard, written before the work runs."),
+                "evidence": _prop("string", "The evidence the returned result must carry."),
+                "context": _prop("string", "Facts the commissioner knows it needs."),
+                "parents": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Native prerequisite task ids.",
+                },
+                "priority": _prop("integer", "Native dispatch priority (higher first)."),
+            },
+            "required": ["child", "title", "why", "accept", "evidence"],
+            "additionalProperties": False,
+        },
     },
     ["title", "assignee"],
 )

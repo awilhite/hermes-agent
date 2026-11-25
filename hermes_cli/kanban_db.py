@@ -27,7 +27,7 @@ import time
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Mapping, Optional
 
 from hermes_cli.kanban_workflow import DEFAULT_STATUSES as VALID_STATUSES
 from toolsets import get_toolset_names
@@ -1168,6 +1168,7 @@ def create_task(
     project_source_task_id: Optional[str] = None,
     creator_task_id: Optional[str] = None,
     completion_contract: Optional[str] = None,
+    commissioning: Optional[Mapping[str, Any]] = None,
 ) -> str:
     """Create a task (optionally under ``parents``); returns its id.
 
@@ -1221,6 +1222,29 @@ def create_task(
     )
     parents = tuple(p for p in parents if p)
     skills_list = _normalize_task_skills(skills)
+
+    # A commission is verified against the real Move wrapper before any row,
+    # edge, event or claim exists. ``write_txn`` below persists the frozen
+    # standard on the created event; it never edits the task body.
+    admission: Optional[dict] = None
+    if commissioning is not None:
+        from hermes_cli.kanban_commissioning import resolve_commissioning
+
+        resolved = resolve_commissioning(
+            conn, commissioning, creator_task_id=creator_task_id, title=title, body=body,
+            assignee=assignee, parents=parents, priority=priority, max_retries=max_retries,
+            idempotency_key=idempotency_key, skills=skills_list,
+            model_override=model_override, provider_override=provider_override,
+            max_runtime_seconds=max_runtime_seconds, goal_mode=goal_mode, triage=triage)
+        if isinstance(resolved, str):
+            return resolved
+        admission = resolved.pop("admission")
+        title, body, assignee = resolved["title"], resolved["body"], resolved["assignee"]
+        parents, priority = tuple(resolved["parents"]), resolved["priority"]
+        max_retries, idempotency_key = resolved["max_retries"], resolved["idempotency_key"]
+        skills_list = resolved["skills"]
+        model_override, provider_override = resolved["model_override"], resolved["provider_override"]
+        max_runtime_seconds = resolved["max_runtime_seconds"]
 
     # Idempotency check BEFORE the write txn (no lock held); a concurrent-create
     # race may insert twice, the next lookup stabilises on the newest.
@@ -1300,6 +1324,7 @@ def create_task(
                         "goal_mode": bool(goal_mode) or None,
                         "model_override": model_override,
                         "provider_override": provider_override,
+                        **({"admission": admission} if admission else {}),
                     },
                 )
                 if task_status == "blocked":
@@ -1830,6 +1855,27 @@ def delete_attachment(conn: sqlite3.Connection, attachment_id: int) -> Optional[
 
 def list_events(conn: sqlite3.Connection, task_id: str) -> list[Event]:
     return [Event.from_row(r) for r in _task_rows(conn, "task_events", task_id, "created_at ASC, id ASC")]
+
+
+def get_task_admission(conn: sqlite3.Connection, task_id: str) -> Optional[dict]:
+    """The immutable commissioning record from the exact ``created`` event, if any.
+
+    Appended once inside ``create_task``'s write transaction; supported edit APIs
+    never rewrite events. ``None`` means legacy/ordinary creation (unknown
+    standard), never an inferred one from the editable body.
+    """
+    row = conn.execute(
+        "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'created' "
+        "ORDER BY created_at ASC, id ASC LIMIT 1", (task_id,),
+    ).fetchone()
+    if row is None or not row["payload"]:
+        return None
+    try:
+        payload = json.loads(row["payload"])
+    except (TypeError, ValueError):
+        return None
+    admission = payload.get("admission") if isinstance(payload, dict) else None
+    return admission if isinstance(admission, dict) else None
 
 
 def _insert_comment(
