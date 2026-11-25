@@ -458,6 +458,11 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "dispatcher SIGTERMs the worker and re-queues the "
                 "task with outcome='timed_out'."
         )),
+        "max_retries": _prop("integer", (
+                "Consecutive-failure circuit breaker for this task. Set 1 to "
+                "block on the first failure instead of retrying. Omit to use "
+                "the dispatcher's kanban.failure_limit config."
+        )),
         "initial_status": {
             "type": "string",
             "enum": ["running", "blocked"],
