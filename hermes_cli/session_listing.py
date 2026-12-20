@@ -13,6 +13,29 @@ _SEARCH_WORDS = {"search", "find"}
 SUBAGENT_SOURCE = "subagent"
 
 
+def default_listing_exclusions(
+    exclude_sources: list[str] | None = None,
+    *,
+    source: str | None = None,
+    sources: list[str] | None = None,
+) -> list[str] | None:
+    """Exclusions for a human-facing listing that names no explicit source scope.
+
+    The gateway RPC and CLI listings deny-list ``INTERNAL_LISTING_SOURCES``
+    (kanban workers, tool integrations, one-shot runs); REST/web clients that
+    omit ``exclude_sources`` must get the same default, or probe sessions
+    surface as chat threads. An explicit ``source``/``sources`` request is a
+    direct ask and keeps the caller's list untouched.
+    """
+    excluded = list(exclude_sources or ())
+    if source or sources:
+        return excluded or None
+    from persistence.conversation.sessions import INTERNAL_LISTING_SOURCES
+
+    excluded += [s for s in INTERNAL_LISTING_SOURCES if s not in excluded]
+    return excluded or None
+
+
 def show_subagent_sessions(hermes_home: str | Path) -> bool:
     """``sessions.show_subagents`` from *hermes_home*'s own config.yaml. One ``serve`` lists many
     profiles' stores, so the store's home decides, never the process ``HERMES_HOME``. False when
