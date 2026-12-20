@@ -34,7 +34,7 @@ import anyio
 from fastapi import APIRouter, Body, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 
-from hermes_cli.session_listing import subagent_listing_scope
+from hermes_cli.session_listing import default_listing_exclusions, subagent_listing_scope
 from hermes_cli.web_deps import late
 from hermes_cli.config import get_process_hermes_home
 from hermes_cli.isolated_scope import scope_to_launch_profile
@@ -620,7 +620,9 @@ def get_profiles_sessions(
     # section source=cron — two independent lists so cron sessions can't starve recents.
     filters = dict(
         source=source or None, sources=_csv_list(sources) or None,
-        exclude_sources=_csv_list(exclude_sources) or None, min_message_count=max(0, min_messages),
+        exclude_sources=default_listing_exclusions(
+            _csv_list(exclude_sources), source=source or None, sources=_csv_list(sources) or None),
+        min_message_count=max(0, min_messages),
         include_archived=archived == "include", archived_only=archived == "only")
     # Over-fetch per profile so the merged+sorted window is correct for the requested page.
     # ``limit`` is already bounded to 500 by FastAPI; the offset is caller-controlled
@@ -699,7 +701,8 @@ def _sidebar_sessions_payload(
     targets = _profile_targets("GET /api/profiles/sessions/sidebar")
 
     recents_scope = (recents_profile or "all").strip() or "all"
-    recents_exclude_list = [s for s in (recents_exclude or "").split(",") if s.strip()]
+    recents_exclude_list = default_listing_exclusions(
+        [s for s in (recents_exclude or "").split(",") if s.strip()]) or []
     messaging_exclude_list = [s for s in (messaging_exclude or "").split(",") if s.strip()]
     # (source, exclude) per slice; ``source=cron`` is the implicit cron taxonomy.
     slice_scope = {"recents": (None, recents_exclude_list), "cron": ("cron", None),

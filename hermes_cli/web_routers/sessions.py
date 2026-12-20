@@ -27,7 +27,7 @@ from fastapi.responses import StreamingResponse
 
 from tui_gateway import git_probe
 
-from hermes_cli.session_listing import subagent_listing_scope
+from hermes_cli.session_listing import default_listing_exclusions, subagent_listing_scope
 from hermes_cli.web_deps import late
 from hermes_cli.web_server_gateway import _strip_session_list_rows
 from hermes_cli.web_server_sessions import _session_count, _session_latest_descendant, _session_rows
@@ -383,9 +383,11 @@ def get_sessions(
             # Source scoping: the desktop splits recents (exclude=cron) from
             # the cron-jobs section (source=cron) into two independent lists.
             source_list = _csv(sources)
+            exclude_list = default_listing_exclusions(
+                _csv(exclude_sources), source=source or None, sources=source_list or None)
             include_subagents, exclude_list = subagent_listing_scope(
                 home, source=source or None, sources=source_list or None,
-                exclude_sources=_csv(exclude_sources) or None)
+                exclude_sources=exclude_list or None)
             scope = dict(
                 source=source or None, sources=source_list or None,
                 exclude_sources=exclude_list or None, cwd_prefix=(cwd_prefix or None),
@@ -487,7 +489,8 @@ async def search_sessions(
             source_filter = source or None
             source_list = _csv(sources)
             include_sources = [source_filter] if source_filter else (source_list or None)
-            exclude_list = _csv(exclude_sources)
+            exclude_list = default_listing_exclusions(
+                _csv(exclude_sources), source=source_filter, sources=source_list or None)
             now = time.time()
 
             def get_session(sid):

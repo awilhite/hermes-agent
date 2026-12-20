@@ -2478,8 +2478,10 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         async def _list() -> list:
             # include_pinned back-fills pins past the recency window; search_query pushes the
             # title needle into SQL (substring) so a hidden/old row is found, exact match below.
+            from persistence.conversation.sessions import INTERNAL_LISTING_SOURCES
             entries = await store.aio.sessions.list_sessions(SessionQuery(
                 sources=(source,) if source else None, include_children=include_children,
+                exclude_sources=None if source else tuple(INTERNAL_LISTING_SOURCES),
                 order=SessionOrder.LAST_ACTIVE, include_pinned=True, search_text=title_filter,
                 include_hidden=include_hidden), SessionWindow(limit=limit, offset=offset))
             if title_filter:
