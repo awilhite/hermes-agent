@@ -165,30 +165,82 @@ async def run_task(connection, params):
     return {'session_id': ref.session_id, 'receipt': asdict(receipt)}
 
 
+def _kanban_worker_env(context, *, inherit: dict | None = None) -> dict:
+    """The env a dispatcher-owned kanban worker carries: card identity + board pins.
+
+    Shared by the spawn path (:func:`worker_spawn_env`) and the in-worker grant
+    (:func:`bind_worker_context`) so the worker is born with the same identity it
+    keeps. Never puts HERMES_DELEGATED_CHILD_CONTEXT in *inherit*.
+    """
+    import os
+
+    env = dict(inherit or {})
+    env.update({
+        'HERMES_KANBAN_TASK': context['task_id'], 'HERMES_KANBAN_BOARD': context['board'],
+        'HERMES_KANBAN_DB': context['db'], 'HERMES_KANBAN_RUN_ID': str(context['run_id']),
+        'HERMES_KANBAN_CLAIM_LOCK': context['claim_lock'], 'HERMES_KANBAN_WORKSPACE': context['workspace'],
+        'HERMES_KANBAN_WORKSPACES_ROOT': context['workspaces_root'], 'HERMES_PROFILE': context['profile'],
+        'HERMES_SESSION_SOURCE': 'kanban'})
+    for key, value in (('HERMES_KANBAN_BRANCH', context.get('branch')), ('HERMES_TENANT', context.get('tenant'))):
+        if value:
+            env[key] = value
+    if context.get('goal_mode'):
+        env['HERMES_KANBAN_GOAL_MODE'] = '1'
+    from hermes_cli.kanban_db_dispatch import _worker_terminal_timeout_env
+    for key in ('TERMINAL_TIMEOUT', 'TERMINAL_MAX_FOREGROUND_TIMEOUT'):
+        value = _worker_terminal_timeout_env(context.get('max_runtime_seconds'), os.environ.get(key))
+        if value:
+            env[key] = value
+    return env
+
+
+def worker_spawn_env(policy, base):
+    """The exec environment for a managed worker; a kanban card's worker is spawned
+    already owning its claim (``HERMES_KANBAN_TASK``/``RUN_ID``/``CLAIM_LOCK``) with
+    any inherited ``HERMES_DELEGATED_CHILD_CONTEXT`` fence removed.
+
+    Without this the worker process is exec'd with the launching gateway's env: a
+    gateway running under a delegated-child fence would hand its marker to the
+    worker, and tool transports/auto-heartbeat would be refused as child mutations.
+    Non-kanban policies return *base* untouched (preserving ordinary worker env).
+    """
+    raw = getattr(policy, 'kanban_json', None) if policy is not None else None
+    context = json.loads(raw or 'null')
+    if not context:
+        return base
+    from agent.delegation_context import DELEGATED_CHILD_ENV_MARKER, KANBAN_ENV_KEYS
+    inherited = dict(base or {})
+    inherited.pop(DELEGATED_CHILD_ENV_MARKER, None)
+    for key in (*KANBAN_ENV_KEYS, 'HERMES_KANBAN_BRANCH', 'HERMES_KANBAN_CLAIM_TTL_SECONDS'):
+        # Never inherit another card's identity/pins through the gateway env.
+        inherited.pop(key, None)
+    required = ('task_id', 'board', 'db', 'run_id', 'claim_lock', 'workspace',
+                'workspaces_root', 'profile')
+    if any(context.get(key) in (None, '') for key in required):
+        # Minimal/synthetic policy without a full claim context: drop the fence but
+        # never invent a worker identity.
+        return inherited
+    return _kanban_worker_env(context, inherit=inherited)
+
+
 def bind_worker_context(frame):
-    """Only the adopted private exec calls this, before tool discovery imports."""
+    """Only the adopted private exec calls this, before tool discovery imports.
+
+    Clears any inherited delegated-child fence BEFORE the first board transaction:
+    the board fence would otherwise refuse this worker's own ``worker_bound`` record
+    (and later its kanban_complete / auto-heartbeat) as a child mutation.
+    """
     import os
     context = json.loads(frame['policy'].get('kanban_json') or 'null')
     if context is None:
         return
     if frame['policy']['source'] != 'kanban':
         raise ValueError('invalid_kanban_policy')
-    env = {'HERMES_KANBAN_TASK': context['task_id'], 'HERMES_KANBAN_BOARD': context['board'],
-        'HERMES_KANBAN_DB': context['db'], 'HERMES_KANBAN_RUN_ID': str(context['run_id']),
-        'HERMES_KANBAN_CLAIM_LOCK': context['claim_lock'], 'HERMES_KANBAN_WORKSPACE': context['workspace'],
-        'HERMES_KANBAN_WORKSPACES_ROOT': context['workspaces_root'], 'HERMES_PROFILE': context['profile'],
-        'HERMES_SESSION_SOURCE': 'kanban'}
-    for key, value in (('HERMES_KANBAN_BRANCH', context['branch']), ('HERMES_TENANT', context['tenant'])):
-        if value:
-            env[key] = value
-    if context['goal_mode']:
-        env['HERMES_KANBAN_GOAL_MODE'] = '1'
-    from hermes_cli.kanban_db_dispatch import _worker_terminal_timeout_env
-    for key in ('TERMINAL_TIMEOUT', 'TERMINAL_MAX_FOREGROUND_TIMEOUT'):
-        value = _worker_terminal_timeout_env(context['max_runtime_seconds'], os.environ.get(key))
-        if value:
-            env[key] = value
+    from agent.delegation_context import DELEGATED_CHILD_ENV_MARKER
+    os.environ.pop(DELEGATED_CHILD_ENV_MARKER, None)
+    env = _kanban_worker_env(context)
     from hermes_cli.kanban_db_connect import connect_closing
+
     from hermes_cli import kanban_db as kb
     with connect_closing(Path(context['db'])) as conn:
         with kb.write_txn(conn):

@@ -56,6 +56,69 @@ def test_claim_freezes_task_policy_and_rejects_forgery(tmp_path, monkeypatch):
         build_policy({'source': 'kanban', 'cwd': str(workspace)}, config)
 
 
+def test_bind_worker_context_grants_identity_and_clears_delegated_marker(tmp_path, monkeypatch):
+    """The dispatcher's claim is the worker grant: even a managed worker spawned from a
+    gateway whose own environment carries HERMES_DELEGATED_CHILD_CONTEXT must come out of
+    ``bind_worker_context`` owning its card (HERMES_KANBAN_TASK/RUN_ID/CLAIM_LOCK, no
+    marker) so ``kanban_complete`` is accepted rather than fenced as a child mutation."""
+    import os
+
+    from gateway import session_kanban
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect_closing
+    from agent.delegation_context import DELEGATED_CHILD_ENV_MARKER
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    for key in ("HERMES_KANBAN_DB", "HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID",
+                "HERMES_KANBAN_CLAIM_LOCK", "HERMES_KANBAN_WORKSPACE", "HERMES_KANBAN_BOARD",
+                "HERMES_KANBAN_WORKSPACES_ROOT", "HERMES_TENANT"):
+        monkeypatch.delenv(key, raising=False)
+    # Simulate a gateway launched inside a fenced/delegated environment: before the grant
+    # the worker inherits a delegated marker and a foreign task id.
+    watched = []
+    monkeypatch.setattr(session_kanban, "_watch_submitter",
+                        lambda db, run_id: watched.append((db, run_id)))
+    kb.init_db()
+    path = kb.kanban_db_path()
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    with connect_closing(path) as conn:
+        task_id = kb.create_task(conn, title="env grant", assignee="default")
+        task = kb.claim_task(conn, task_id, claimer="test-owner:123")
+        assert task is not None and task.current_run_id is not None
+        context = {
+            "db": str(path), "task_id": task_id, "board": "default",
+            "run_id": task.current_run_id, "claim_lock": task.claim_lock,
+            "workspace": str(workspace), "workspaces_root": str(tmp_path / "workspaces"),
+            "profile": "default", "branch": None, "tenant": None,
+            "goal_mode": False, "max_runtime_seconds": None,
+        }
+    frame = {"policy": {"source": "kanban", "kanban_json": json.dumps(context)}}
+    before = dict(os.environ)
+    cwd = os.getcwd()
+    try:
+        # The launching gateway was itself a fenced delegate descendant.
+        os.environ[DELEGATED_CHILD_ENV_MARKER] = str(tmp_path)
+        os.environ["HERMES_KANBAN_TASK"] = "t_foreign"
+        session_kanban.bind_worker_context(frame)
+        assert DELEGATED_CHILD_ENV_MARKER not in os.environ
+        assert os.environ["HERMES_KANBAN_TASK"] == task_id
+        assert os.environ["HERMES_KANBAN_RUN_ID"] == str(task.current_run_id)
+        assert os.environ["HERMES_KANBAN_CLAIM_LOCK"] == task.claim_lock
+        assert watched == [(path, task.current_run_id)]
+        from tools import kanban_tools as kt
+        out = json.loads(kt._handle_complete({"summary": "bound worker closed its card"}))
+        assert out.get("ok") is True, out
+        assert out.get("task_id") == task_id
+    finally:
+        os.chdir(cwd)
+        os.environ.clear()
+        os.environ.update(before)
+    with connect_closing(path) as conn:
+        done = kb.get_task(conn, task_id)
+    assert done is not None and done.status == "done"
+
+
 @pytest.mark.parametrize('mode', ['complete', 'timeout', 'rate_limit', 'billing', 'crash'])
 def test_real_dispatcher_lifecycle(tmp_path, mode):
     import os

@@ -841,6 +841,11 @@ def _worker_launch(authority, row, policy):
     so it is not detachable and keeps the ordinary Stop. Everywhere else ``start_new_session``
     already detaches it, with ``_worker_env`` unchanged."""
     argv, env = [sys.executable, '-m', 'agent.managed_worker'], _worker_env(authority)
+    if getattr(policy, 'kanban_json', None) is not None:
+        # A kanban card's worker is exec'd already owning its claim with any
+        # delegated-child fence from the launching gateway removed.
+        from gateway.session_kanban import worker_spawn_env
+        env = worker_spawn_env(policy, os.environ if env is None else env)
     from gateway.session_detached_workers import detach_enabled
     if policy is None or not detach_enabled(policy):
         return argv, env, False
