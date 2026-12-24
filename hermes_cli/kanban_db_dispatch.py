@@ -1864,32 +1864,6 @@ def dispatch_once(
     return result
 
 
-def _call_spawn_fn(spawn_fn, task: Task, workspace: str, board: Optional[str]) -> Optional[int]:
-    """Call a dispatcher ``spawn_fn``, passing ``board`` only when it accepts it.
-
-    Injected stubs (tests, embedders, older callers) commonly define
-    ``spawn_fn(task, workspace)``; an unconditional ``board=`` kwarg turns their
-    spawn into ``spawn_failed`` (``TypeError: unexpected keyword argument
-    'board'``). Decide from the callable's signature so a ``TypeError`` raised
-    *inside* the spawn body stays a real spawn failure and is never retried a
-    second time without the board pin.
-    """
-    import inspect
-
-    try:
-        parameters = list(inspect.signature(spawn_fn).parameters.values())
-    except (TypeError, ValueError):
-        # Not introspectable (some builtins/C callables): keep the legacy
-        # two-argument contract rather than risking a duplicate call.
-        return spawn_fn(task, workspace)
-    accepts_board = any(
-        p.name == "board" or p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters
-    )
-    if accepts_board:
-        return spawn_fn(task, workspace, board=board)
-    return spawn_fn(task, workspace)
-
-
 def _dispatch_lane_task(
     conn: sqlite3.Connection,
     row: sqlite3.Row,
@@ -1989,7 +1963,12 @@ def _dispatch_lane_task(
         # worker's system prompt via KANBAN_GUIDANCE.
         claimed.skills = list(dict.fromkeys([*(claimed.skills or []), "sdlc-review"]))
     try:
-        pid = _call_spawn_fn(spawn_fn if spawn_fn is not None else _default_spawn, claimed, str(workspace), board)
+        if spawn_fn is None:
+            pid = _default_spawn(claimed, str(workspace), board=board)
+        else:
+            # Injected spawn callables keep the legacy two-argument contract;
+            # the board pin is only meaningful to the built-in spawn path.
+            pid = spawn_fn(claimed, str(workspace))
         if pid:
             _set_worker_pid(conn, claimed.id, int(pid), run_id=claimed.current_run_id, claim_lock=claimed.claim_lock)
         # Fires AFTER the PID (when reported) is durably persisted. Best-effort.
@@ -2180,7 +2159,8 @@ def _dispatch_once_locked(
 ) -> DispatchResult:
     """One dispatcher tick: reclaim stale/crashed running tasks, promote
     todo -> ready, then atomically claim each spawnable ready/review row and
-    call ``spawn_fn(task, workspace_path, board=board) -> Optional[int]``, recording
+    call ``spawn_fn(task, workspace_path) -> Optional[int]`` (legacy two-argument
+    contract; the built-in spawn path receives the board pin directly), recording
     the PID so later ticks catch crashes before the TTL. Cap semantics:
     :func:`_tick_spawn_budget`."""
     result = DispatchResult()

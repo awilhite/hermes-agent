@@ -1,6 +1,7 @@
-"""The dispatcher calls ``spawn_fn(task, workspace, board=board)`` exactly once per claim, through the real
-kanban store and dispatcher with the assignee a real profile. ``spawn_fn`` is the dispatcher's own injection
-point for starting a worker; the test's one raises, as a spawn that fails does."""
+"""The dispatcher calls ``spawn_fn(task, workspace)`` with the legacy two-argument
+contract exactly once per claim, through the real kanban store and dispatcher with the
+assignee a real profile. ``spawn_fn`` is the dispatcher's own injection point for
+starting a worker; the built-in spawn path receives the board pin directly."""
 
 from __future__ import annotations
 
@@ -24,14 +25,13 @@ def kanban_home(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("error", [ValueError("task has no assignee"), TypeError("bad goal_max_turns")])
-def test_an_error_inside_spawn_is_not_retried_without_the_board(kanban_home, error):
-    """A ``ValueError``/``TypeError`` raised INSIDE ``spawn_fn`` is a spawn failure, never a cue to call
-    it again without ``board`` (which would place the worker on the default board instead of the one
-    the task was claimed from)."""
-    boards = []
+def test_an_error_inside_spawn_is_not_retried(kanban_home, error):
+    """A ``ValueError``/``TypeError`` raised INSIDE ``spawn_fn`` is a spawn failure and
+    the dispatcher never calls the stub a second time."""
+    calls = []
 
-    def spawn_refuses(task, workspace, board=None):
-        boards.append(board)
+    def spawn_refuses(task, workspace):
+        calls.append((task.id, workspace))
         raise error
 
     from hermes_cli.profiles import create_profile
@@ -41,7 +41,7 @@ def test_an_error_inside_spawn_is_not_retried_without_the_board(kanban_home, err
         tid = kb.create_task(conn, title="t", assignee="worker")
         kbd.dispatch_once(conn, spawn_fn=spawn_refuses, failure_limit=5)
         outcomes = [r["outcome"] for r in conn.execute("SELECT outcome FROM task_runs WHERE task_id = ?", (tid,))]
-    assert len(boards) == 1, f"spawn_fn ran {len(boards)} times"
+    assert len(calls) == 1, f"spawn_fn ran {len(calls)} times"
     assert outcomes == ["spawn_failed"]
 
 
@@ -74,25 +74,25 @@ def test_two_arg_spawn_fn_dispatches_cleanly(kanban_home):
     assert task_row["worker_pid"] == 4242
 
 
-def test_call_spawn_fn_passes_board_only_when_accepted():
-    """Board-aware callables still receive the board pin; two-arg callables never see it,
-    and a ``TypeError`` raised INSIDE a spawn body is not mistaken for a signature error."""
-    from hermes_cli.kanban_db_dispatch import _call_spawn_fn
+def test_default_spawn_receives_board_pin(kanban_home, monkeypatch):
+    """The built-in spawn path still receives the board pin; injected stubs use the
+    legacy two-argument contract without any signature probing."""
+    from hermes_cli.profiles import create_profile
 
+    create_profile("worker", no_alias=True, no_skills=True, seed_model=False)
+    kb.create_board("second")
     seen = []
-    assert _call_spawn_fn(lambda t, w: (seen.append((t, w)) or 4242), "t1", "w1", "b1") == 4242
-    assert seen == [("t1", "w1")]
 
-    seen.clear()
-    assert _call_spawn_fn(lambda t, w, board=None: (seen.append((t, w, board)) or 7), "t2", "w2", "b2") == 7
-    assert seen == [("t2", "w2", "b2")]
+    def fake_default_spawn(task, workspace, board=None):
+        seen.append((task.id, workspace, board))
+        return 5151
 
-    seen.clear()
-    assert _call_spawn_fn(lambda t, w, **kw: (seen.append(kw.get("board")) or 9), "t3", "w3", "b3") == 9
-    assert seen == ["b3"]
+    monkeypatch.setattr(kbd, "_default_spawn", fake_default_spawn)
+    with kbc.connect(board="second") as conn:
+        tid = kb.create_task(conn, title="t", assignee="worker")
+        res = kbd.dispatch_once(conn, board="second", failure_limit=5)
 
-    def body_typeerror(task, workspace, board=None):
-        raise TypeError("bad goal_max_turns")
-
-    with pytest.raises(TypeError, match="bad goal_max_turns"):
-        _call_spawn_fn(body_typeerror, "t4", "w4", None)
+    assert len(seen) == 1
+    assert seen[0][0] == tid
+    assert seen[0][2] == "second"
+    assert res.spawned and res.spawned[0][0] == tid
